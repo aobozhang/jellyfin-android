@@ -180,4 +180,32 @@
     <string name="download_location_not_set_description">To download media, please select a folder where the files should be stored.</string>
     <string name="download_location_inaccessible">Download location inaccessible</string>
     <string name="download_location_inaccessible_description">The selected download location is no longer accessible. Please select a different folder to resume downloads.</string>
+
+    <!-- Short video mode -->
+    <string name="short_video_mode">Short video mode</string>
+    <string name="short_video_normal_mode">Normal player</string>
+    <string name="short_video_back">Back</string>
+    <string name="short_video_source_title">Playback source</string>
+    <string name="short_video_current_queue">Current playback queue</string>
+    <string name="short_video_scope_title">All of \"%1$s\"</string>
+    <string name="short_video_scope_subtitle">%1$d videos · includes subfolders</string>
+    <string name="short_video_default_source">Set as default source</string>
+    <string name="short_video_switch_source">Switch source</string>
+    <string name="short_video_empty_title">No playable videos here</string>
+    <string name="short_video_empty_message">The folder may be empty, contain only photos, or the server may be unreachable.</string>
+    <string name="short_video_error_title">Unable to load videos</string>
+    <string name="short_video_error_message">Check the server connection and try again.</string>
+    <string name="short_video_aspect_fit">Fit</string>
+    <string name="short_video_aspect_zoom">Fill (crop)</string>
+    <string name="short_video_aspect_stretch">Stretch</string>
+    <string name="short_video_play">Play</string>
+    <string name="short_video_pause">Pause</string>
+    <string name="short_video_speed">Playback speed</string>
+    <string name="short_video_subtitles">Subtitles</string>
+    <string name="short_video_audio">Audio track</string>
+    <string name="short_video_more">More</string>
+    <string name="short_video_zoom_level">%1$sx</string>
+    <string name="short_video_sort_recent">Recently added</string>
+    <string name="short_video_sort_random">Random</string>
+    <string name="short_video_sort_name">Name</string>
 </resources>

@@ -5,8 +5,11 @@ import android.content.SharedPreferences
 import android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 import androidx.core.content.edit
 import org.jellyfin.mobile.downloads.DownloadMethod
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import org.jellyfin.mobile.player.mediasegments.MediaSegmentAction
 import org.jellyfin.mobile.player.mediasegments.toMediaSegmentActionsString
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSource
 import org.jellyfin.mobile.settings.ExternalPlayerPackage
 import org.jellyfin.mobile.settings.VideoPlayerType
 import org.jellyfin.mobile.utils.Constants
@@ -132,4 +135,31 @@ class AppPreferences(context: Context) {
     var externalPlayerApp: String
         get() = sharedPreferences.getString(Constants.PREF_EXTERNAL_PLAYER_APP, ExternalPlayerPackage.SYSTEM_DEFAULT)!!
         set(value) = sharedPreferences.edit { putString(Constants.PREF_EXTERNAL_PLAYER_APP, value) }
+
+    var shortVideoDefaultSource: ShortVideoSource?
+        get() {
+            val stored = sharedPreferences.getString(Constants.PREF_SHORT_VIDEO_DEFAULT_SOURCE, null)
+                ?.let { raw -> runCatching { Json.decodeFromString<StoredShortVideoSource>(raw) }.getOrNull() }
+                ?: return null
+            // Library ids belong to a server and permissions belong to a user.
+            if (stored.serverId != currentServerId || stored.userId != currentUserId) return null
+            return stored.source
+        }
+        set(value) {
+            sharedPreferences.edit {
+                if (value == null) {
+                    remove(Constants.PREF_SHORT_VIDEO_DEFAULT_SOURCE)
+                } else {
+                    val stored = StoredShortVideoSource(currentServerId, currentUserId, value)
+                    putString(Constants.PREF_SHORT_VIDEO_DEFAULT_SOURCE, Json.encodeToString(stored))
+                }
+            }
+        }
 }
+
+@Serializable
+private data class StoredShortVideoSource(
+    val serverId: Long? = null,
+    val userId: Long? = null,
+    val source: ShortVideoSource,
+)

@@ -13,11 +13,25 @@
         android:layout_height="wrap_content"
         android:theme="@style/ThemeOverlay.App.BackButton"
         app:contentInsetStartWithNavigation="0dp"
-        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/short_video_button"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent"
         app:navigationIcon="?attr/homeAsUpIndicator"
         tools:title="Star Wars: A New Hope" />
+
+    <androidx.appcompat.widget.AppCompatImageButton
+        android:id="@+id/short_video_button"
+        android:layout_width="@dimen/exo_bottom_controls_size"
+        android:layout_height="@dimen/exo_bottom_controls_size"
+        android:layout_marginTop="4dp"
+        android:layout_marginEnd="@dimen/exo_bottom_controls_margin"
+        android:background="@drawable/ripple_background_circular"
+        android:contentDescription="@string/short_video_mode"
+        android:padding="@dimen/exo_bottom_controls_padding"
+        android:src="@drawable/ic_short_video_white_24dp"
+        android:tint="?android:textColorPrimary"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
     <androidx.appcompat.widget.AppCompatImageButton
         android:id="@+id/previous_button"

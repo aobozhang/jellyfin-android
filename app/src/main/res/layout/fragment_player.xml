@@ -11,7 +11,8 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         app:pause_icon="@drawable/ic_pause_black_42dp"
-        app:play_icon="@drawable/ic_play_black_42dp" />
+        app:play_icon="@drawable/ic_play_black_42dp"
+        app:surface_type="texture_view" />
 
     <View
         android:id="@+id/seek_ripple_overlay"
@@ -160,4 +161,8 @@
             android:textSize="18sp"
             tools:visibility="visible"/>
     </FrameLayout>
+
+    <include
+        android:id="@+id/short_video_overlay"
+        layout="@layout/view_short_video_overlay" />
 </FrameLayout>

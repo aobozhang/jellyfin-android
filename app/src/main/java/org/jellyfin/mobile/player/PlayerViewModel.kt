@@ -145,6 +145,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var skipMediaSegmentUpdateJob: Job? = null
     private var fallbackRetryJob: Job? = null
 
+    var isShortVideoMode: Boolean = false
+        private set
+    var shortVideoEndedHandler: (suspend () -> Boolean)? = null
+
     /**
      * Returns the current ExoPlayer instance or null
      */
@@ -562,6 +566,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             .send()
     }
 
+    fun setShortVideoMode(enabled: Boolean) {
+        isShortVideoMode = enabled
+        if (!enabled) queueManager.clearPrefetch()
+    }
+
     // Player controls
     fun play() {
         playerOrNull?.play()
@@ -727,6 +736,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             }
             mediaSession.isActive = true
             notificationHelper.postNotification()
+            if (isShortVideoMode) queueManager.prefetchNext()
         }
 
         // Setup or stop regular progress updates
@@ -762,8 +772,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }
                 Player.STATE_ENDED -> {
                     reportPlaybackStop()
-                    if (!autoPlayNextEpisodeEnabled || !queueManager.next()) {
-                        releasePlayer()
+                    when {
+                        isShortVideoMode -> if (!(shortVideoEndedHandler?.invoke() ?: queueManager.nextLoop())) releasePlayer()
+                        !autoPlayNextEpisodeEnabled || !queueManager.next() -> releasePlayer()
                     }
                 }
             }

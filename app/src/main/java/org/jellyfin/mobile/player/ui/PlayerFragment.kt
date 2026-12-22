@@ -26,6 +26,7 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import io.github.peerless2012.ass.media.AssHandler
 import io.github.peerless2012.ass.media.widget.AssSubtitleView
@@ -75,6 +76,9 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     private val toolbar: Toolbar get() = playerControlsBinding.toolbar
     private val fullscreenSwitcher: ImageButton get() = playerControlsBinding.fullscreenSwitcher
     private var playerMenus: PlayerMenus? = null
+    private var shortVideoController: ShortVideoController? = null
+    private var restoreControllerOnExit = true
+    private var restoreResizeModeOnExit = AspectRatioFrameLayout.RESIZE_MODE_FIT
 
     private lateinit var playerFullscreenHelper: PlayerFullscreenHelper
     lateinit var playerLockScreenHelper: PlayerLockScreenHelper
@@ -110,7 +114,7 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         viewModel.playerState.observe(this) { playerState ->
             val isPlaying = viewModel.playerOrNull?.isPlaying == true
             requireActivity().window.keepScreenOn = isPlaying
-            loadingIndicator.isVisible = playerState == Player.STATE_BUFFERING
+            loadingIndicator.isVisible = !viewModel.isShortVideoMode && playerState == Player.STATE_BUFFERING
         }
         viewModel.decoderType.observe(this) { type ->
             playerMenus?.updatedSelectedDecoder(type)
@@ -120,12 +124,14 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
             requireContext().toast(safeMessage)
         }
         viewModel.queueManager.currentMediaSource.observe(this) { mediaSource ->
-            if (mediaSource.selectedVideoStream?.isLandscape == false) {
-                // For portrait videos, immediately enable fullscreen
-                playerFullscreenHelper.enableFullscreen()
-            } else if (appPreferences.exoPlayerStartLandscapeVideoInLandscape) {
-                // Auto-switch to landscape for landscape videos if enabled
-                requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            if (!viewModel.isShortVideoMode) {
+                if (mediaSource.selectedVideoStream?.isLandscape == false) {
+                    // For portrait videos, immediately enable fullscreen
+                    playerFullscreenHelper.enableFullscreen()
+                } else if (appPreferences.exoPlayerStartLandscapeVideoInLandscape) {
+                    // Auto-switch to landscape for landscape videos if enabled
+                    requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
             }
 
             // Update title and player menus
@@ -191,6 +197,12 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
                 right = systemInsets.right,
                 bottom = systemInsets.bottom,
             )
+            playerBinding.shortVideoOverlay.shortRoot.updatePadding(
+                left = systemInsets.left,
+                top = systemInsets.top,
+                right = systemInsets.right,
+                bottom = systemInsets.bottom,
+            )
 
             // Update fullscreen switcher icon
             val fullscreenDrawable = when {
@@ -227,18 +239,61 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         fullscreenSwitcher.setOnClickListener {
             toggleFullscreen()
         }
+
+        // Short video mode entry
+        playerControlsBinding.shortVideoButton.setOnClickListener {
+            enterShortVideoMode()
+        }
+        shortVideoController = ShortVideoController(this, playerBinding, viewModel).also { it.attach() }
+        if (viewModel.isShortVideoMode) {
+            playerView.useController = false
+            playerFullscreenHelper.enableFullscreen()
+            shortVideoController?.activate()
+        }
+    }
+
+    override fun onInterceptBackPressed(): Boolean = shortVideoController?.handleBack() == true
+
+    private fun enterShortVideoMode() {
+        if (viewModel.isShortVideoMode) return
+        viewModel.setShortVideoMode(true)
+        restoreControllerOnExit = playerView.useController
+        restoreResizeModeOnExit = playerView.resizeMode
+        playerView.useController = false
+        playerLockScreenHelper.hideUnlockButton()
+        playerMenus?.dismissPlaybackInfo()
+        orientationListener.disable()
+        requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        playerFullscreenHelper.enableFullscreen()
+        loadingIndicator.isVisible = false
+        shortVideoController?.activate()
+    }
+
+    fun exitShortVideoMode() {
+        if (!viewModel.isShortVideoMode) return
+        viewModel.setShortVideoMode(false)
+        shortVideoController?.deactivate()
+        playerView.resizeMode = restoreResizeModeOnExit
+        requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        updateFullscreenState(resources.configuration)
+        if (restoreControllerOnExit) orientationListener.enable()
+        playerView.useController = restoreControllerOnExit
+        if (playerView.useController && !playerView.isControllerFullyVisible) {
+            playerView.showController()
+        }
+        loadingIndicator.isVisible = viewModel.playerState.value == Player.STATE_BUFFERING
     }
 
     override fun onStart() {
         super.onStart()
-        orientationListener.enable()
+        if (!viewModel.isShortVideoMode) orientationListener.enable()
     }
 
     override fun onResume() {
         super.onResume()
 
         // When returning from another app, fullscreen mode for landscape orientation has to be set again
-        if (isLandscape()) {
+        if (!viewModel.isShortVideoMode && isLandscape()) {
             playerFullscreenHelper.enableFullscreen()
         }
 
@@ -409,7 +464,10 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
-        playerView.useController = !isInPictureInPictureMode
+        if (!viewModel.isShortVideoMode) {
+            playerView.useController = !isInPictureInPictureMode
+        }
+        shortVideoController?.hideForPictureInPicture(isInPictureInPictureMode)
         if (isInPictureInPictureMode) {
             playerMenus?.dismissPlaybackInfo()
             playerLockScreenHelper.hideUnlockButton()
@@ -421,8 +479,10 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         Handler(Looper.getMainLooper()).post {
             if (!isAdded) return@post
 
-            updateFullscreenState(newConfig)
-            playerGestureHelper.handleConfiguration(newConfig)
+            if (!viewModel.isShortVideoMode) {
+                updateFullscreenState(newConfig)
+                playerGestureHelper.handleConfiguration(newConfig)
+            }
         }
     }
 
@@ -433,6 +493,9 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        shortVideoController?.deactivate()
+        shortVideoController = null
+
         // Detach player from PlayerView
         playerView.player = null
 

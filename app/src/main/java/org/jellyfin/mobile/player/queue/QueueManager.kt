@@ -9,7 +9,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jellyfin.mobile.data.dao.DownloadDao
 import org.jellyfin.mobile.downloads.DownloadFileType
@@ -53,6 +57,12 @@ class QueueManager(
 
     private var currentQueue: List<UUID> = emptyList()
     private var currentQueueIndex: Int = 0
+    private var initialQueue: List<UUID> = emptyList()
+    private var initialQueueIndex: Int = 0
+
+    private var loadGeneration = 0
+    private var lastSwitchPreferRemote = false
+    private val prefetchedSources = mutableMapOf<UUID, Deferred<Result<Pair<RemoteJellyfinMediaSource, MediaSource>>>>()
 
     private var playbackRetries = 0
     private var lastPlaybackError = 0L
@@ -70,8 +80,12 @@ class QueueManager(
      * @return an error of type [PlayerException] or null on success.
      */
     suspend fun initializePlaybackQueue(playOptions: PlayOptions, preferences: PlayerWebPreferences? = null): PlayerException? {
+        clearPrefetch()
         currentQueue = playOptions.ids
         currentQueueIndex = playOptions.startIndex
+        initialQueue = playOptions.ids
+        initialQueueIndex = playOptions.startIndex
+        lastSwitchPreferRemote = false
         resetPlaybackFallback()
 
         val itemId = when {
@@ -104,6 +118,7 @@ class QueueManager(
                 audioStreamIndex = playOptions.audioStreamIndex,
                 subtitleStreamIndex = playOptions.subtitleStreamIndex,
                 playWhenReady = true,
+                generation = nextGeneration(),
             )
         }
 
@@ -162,31 +177,60 @@ class QueueManager(
         playWhenReady: Boolean = true,
         enableDirectPlay: Boolean? = null,
         enableDirectStream: Boolean? = null,
+        generation: Int,
     ): PlayerException? {
-        mediaSourceResolver.resolveMediaSource(
-            itemId = itemId,
-            mediaSourceId = mediaSourceId,
-            deviceProfile = deviceProfile,
-            maxStreamingBitrate = maxStreamingBitrate,
-            startTime = startTime,
-            audioStreamIndex = audioStreamIndex,
-            subtitleStreamIndex = subtitleStreamIndex,
-            enableDirectPlay = enableDirectPlay,
-            enableDirectStream = enableDirectStream,
-        ).onSuccess { jellyfinMediaSource ->
-            // Ensure transcoding of the current element is stopped
-            getCurrentMediaSourceOrNull()?.let { oldMediaSource ->
-                viewModel.stopTranscoding(oldMediaSource as RemoteJellyfinMediaSource)
-            }
+        val usePrefetch = mediaSourceId == null &&
+            startTime == null &&
+            audioStreamIndex == null &&
+            subtitleStreamIndex == null &&
+            enableDirectPlay == null &&
+            enableDirectStream == null
 
-            _currentMediaSource.value = jellyfinMediaSource
-
-            // Load new media source
-            viewModel.load(jellyfinMediaSource, prepareStreams(jellyfinMediaSource), playWhenReady)
-        }.onFailure { error ->
-            // Should always be of this type, other errors are silently dropped
-            return error as? PlayerException
+        val resolved = if (usePrefetch) {
+            val prefetched = prefetchedSources.remove(itemId)
+            val prefetchedResult: Result<Pair<RemoteJellyfinMediaSource, MediaSource>>? = prefetched?.let { deferred ->
+                runCatching { deferred.await() }.getOrNull()
+            }?.takeIf { it.isSuccess }
+            prefetchedResult ?: resolveRemotePrepared(
+                itemId = itemId,
+                maxStreamingBitrate = maxStreamingBitrate,
+            )
+        } else {
+            resolveRemotePrepared(
+                itemId = itemId,
+                mediaSourceId = mediaSourceId,
+                maxStreamingBitrate = maxStreamingBitrate,
+                startTime = startTime,
+                audioStreamIndex = audioStreamIndex,
+                subtitleStreamIndex = subtitleStreamIndex,
+                enableDirectPlay = enableDirectPlay,
+                enableDirectStream = enableDirectStream,
+            )
         }
+
+        if (resolved.isFailure) {
+            if (generation != loadGeneration) return null
+            // Should always be of this type, other errors are silently dropped
+            return resolved.exceptionOrNull() as? PlayerException
+        }
+
+        val (jellyfinMediaSource, exoMediaSource) = resolved.getOrThrow()
+
+        // A newer switch was requested while this item was resolving.
+        if (generation != loadGeneration) {
+            viewModel.viewModelScope.launch { viewModel.stopTranscoding(jellyfinMediaSource) }
+            return null
+        }
+
+        // Ensure transcoding of the current element is stopped
+        getCurrentMediaSourceOrNull()?.let { oldMediaSource ->
+            if (oldMediaSource is RemoteJellyfinMediaSource) viewModel.stopTranscoding(oldMediaSource)
+        }
+
+        _currentMediaSource.value = jellyfinMediaSource
+
+        // Load new media source
+        viewModel.load(jellyfinMediaSource, exoMediaSource, playWhenReady)
         return null
     }
 
@@ -194,6 +238,7 @@ class QueueManager(
      * Reinitialize current media source without changing settings
      */
     fun tryRestartPlayback() {
+        nextGeneration()
         with(getCurrentMediaSourceOrNull()) {
             when (this) {
                 is LocalJellyfinMediaSource -> prepareStreams(this)
@@ -251,6 +296,7 @@ class QueueManager(
             playWhenReady = true,
             enableDirectPlay = if (playbackRetries > 1) false else null,
             enableDirectStream = if (playbackRetries > 2) false else null,
+            generation = nextGeneration(),
         ) == null
     }
 
@@ -273,6 +319,7 @@ class QueueManager(
             audioStreamIndex = currentMediaSource.selectedAudioStreamIndex,
             subtitleStreamIndex = currentMediaSource.selectedSubtitleStreamIndex,
             playWhenReady = currentPlayState.playWhenReady,
+            generation = nextGeneration(),
         ) == null
     }
 
@@ -280,17 +327,38 @@ class QueueManager(
 
     fun hasNext(): Boolean = currentQueue.isNotEmpty() && currentQueueIndex < currentQueue.lastIndex
 
+    fun getQueueSnapshot(): Pair<List<UUID>, Int> = currentQueue to currentQueueIndex
+
+    fun getInitialQueueSnapshot(): Pair<List<UUID>, Int> = initialQueue to initialQueueIndex
+
+    fun setQueue(ids: List<UUID>, index: Int, preferRemote: Boolean) {
+        clearPrefetch()
+        currentQueue = ids
+        currentQueueIndex = index.coerceIn(0, (ids.size - 1).coerceAtLeast(0))
+        lastSwitchPreferRemote = preferRemote
+        nextGeneration()
+    }
+
+    fun appendToQueue(ids: List<UUID>) {
+        if (ids.isEmpty()) return
+        val existing = currentQueue.toHashSet()
+        currentQueue = currentQueue + ids.filterNot { existing.contains(it) }
+    }
+
     suspend fun previous(): Boolean {
         if (!hasPrevious()) return false
 
         val currentMediaSource = getCurrentMediaSourceOrNull() as? RemoteJellyfinMediaSource ?: return false
 
         resetPlaybackFallback()
+        val generation = nextGeneration()
+        currentQueueIndex--
 
         startRemotePlayback(
-            itemId = currentQueue[--currentQueueIndex],
+            itemId = currentQueue[currentQueueIndex],
             mediaSourceId = null,
             maxStreamingBitrate = currentMediaSource.maxStreamingBitrate,
+            generation = generation,
         )
         return true
     }
@@ -299,6 +367,7 @@ class QueueManager(
         if (!hasNext()) return false
 
         resetPlaybackFallback()
+        val generation = nextGeneration()
 
         when (val currentMediaSource = getCurrentMediaSourceOrNull()) {
             is LocalJellyfinMediaSource -> startDownloadPlayback(
@@ -309,10 +378,107 @@ class QueueManager(
                 itemId = currentQueue[++currentQueueIndex],
                 mediaSourceId = null,
                 maxStreamingBitrate = currentMediaSource.maxStreamingBitrate,
+                generation = generation,
             )
             null -> return false
         }
         return true
+    }
+
+    suspend fun jumpTo(index: Int, playWhenReady: Boolean = true, preferRemote: Boolean = false): Boolean {
+        if (index !in currentQueue.indices) return false
+
+        val previousIndex = currentQueueIndex
+        val currentMediaSource = getCurrentMediaSourceOrNull()
+        lastSwitchPreferRemote = preferRemote
+        currentQueueIndex = index
+        resetPlaybackFallback()
+        val generation = nextGeneration()
+        val itemId = currentQueue[index]
+
+        val error = when {
+            preferRemote || currentMediaSource !is LocalJellyfinMediaSource -> startRemotePlayback(
+                itemId = itemId,
+                mediaSourceId = null,
+                maxStreamingBitrate = (currentMediaSource as? RemoteJellyfinMediaSource)?.maxStreamingBitrate,
+                playWhenReady = playWhenReady,
+                generation = generation,
+            )
+            else -> startDownloadPlayback(itemId = itemId, playWhenReady = playWhenReady)
+        }
+        if (error != null) {
+            if (generation == loadGeneration) currentQueueIndex = previousIndex
+            return false
+        }
+        return true
+    }
+
+    suspend fun nextLoop(): Boolean {
+        if (currentQueue.isEmpty()) return false
+        val nextIndex = (currentQueueIndex + 1) % currentQueue.size
+        return jumpTo(nextIndex, playWhenReady = true, preferRemote = lastSwitchPreferRemote)
+    }
+
+    fun prefetchNext() {
+        if (currentQueue.isEmpty()) return
+        val currentMediaSource = getCurrentMediaSourceOrNull()
+        if (currentMediaSource is LocalJellyfinMediaSource && !lastSwitchPreferRemote) return
+        val nextIndex = (currentQueueIndex + 1) % currentQueue.size
+        val nextItemId = currentQueue[nextIndex]
+        if (nextItemId == currentMediaSource?.itemId) return
+
+        val staleKeys = prefetchedSources.keys.filter { it != nextItemId }
+        staleKeys.forEach { key -> prefetchedSources.remove(key)?.let(::discardPrefetch) }
+        if (prefetchedSources.containsKey(nextItemId)) return
+
+        while (prefetchedSources.size >= PREFETCH_CACHE_SIZE) {
+            val oldestKey = prefetchedSources.keys.firstOrNull() ?: break
+            prefetchedSources.remove(oldestKey)?.let(::discardPrefetch)
+        }
+
+        val maxBitrate = (currentMediaSource as? RemoteJellyfinMediaSource)?.maxStreamingBitrate
+        prefetchedSources[nextItemId] = viewModel.viewModelScope.async {
+            resolveRemotePrepared(itemId = nextItemId, maxStreamingBitrate = maxBitrate)
+        }
+    }
+
+    fun clearPrefetch() {
+        val pending = prefetchedSources.values.toList()
+        prefetchedSources.clear()
+        pending.forEach(::discardPrefetch)
+    }
+
+    private fun discardPrefetch(deferred: Deferred<Result<Pair<RemoteJellyfinMediaSource, MediaSource>>>) {
+        deferred.cancel()
+        viewModel.viewModelScope.launch {
+            val source = runCatching { deferred.await() }.getOrNull()?.getOrNull()?.first ?: return@launch
+            viewModel.stopTranscoding(source)
+        }
+    }
+
+    private fun nextGeneration(): Int = ++loadGeneration
+
+    private suspend fun resolveRemotePrepared(
+        itemId: UUID,
+        mediaSourceId: String? = null,
+        maxStreamingBitrate: Int? = null,
+        startTime: Duration? = null,
+        audioStreamIndex: Int? = null,
+        subtitleStreamIndex: Int? = null,
+        enableDirectPlay: Boolean? = null,
+        enableDirectStream: Boolean? = null,
+    ): Result<Pair<RemoteJellyfinMediaSource, MediaSource>> {
+        return mediaSourceResolver.resolveMediaSource(
+            itemId = itemId,
+            mediaSourceId = mediaSourceId,
+            deviceProfile = deviceProfile,
+            maxStreamingBitrate = maxStreamingBitrate,
+            startTime = startTime,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+            enableDirectPlay = enableDirectPlay,
+            enableDirectStream = enableDirectStream,
+        ).mapCatching { source -> source to prepareStreams(source) }
     }
 
     /**
@@ -461,6 +627,7 @@ class QueueManager(
                 audioStreamIndex = stream.index,
                 subtitleStreamIndex = currentMediaSource.selectedSubtitleStreamIndex,
                 playWhenReady = currentPlayState.playWhenReady,
+                generation = nextGeneration(),
             )
             null -> return false
         }
@@ -495,6 +662,7 @@ class QueueManager(
                 audioStreamIndex = mediaSource.selectedAudioStreamIndex,
                 subtitleStreamIndex = stream?.index ?: -1, // -1 disables subtitles, null would select the default subtitle
                 playWhenReady = currentPlayState.playWhenReady,
+                generation = nextGeneration(),
             )
             null -> return false
         }
@@ -504,5 +672,6 @@ class QueueManager(
     companion object {
         private const val MAX_PLAYBACK_RETRIES = 3
         private const val PLAYBACK_RETRY_RESET_MS = 30_000L
+        private const val PREFETCH_CACHE_SIZE = 2
     }
 }

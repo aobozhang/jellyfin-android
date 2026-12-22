@@ -1,0 +1,1285 @@
+package org.jellyfin.mobile.player.ui
+
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
+import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.Player
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import org.jellyfin.mobile.R
+import org.jellyfin.mobile.app.AppPreferences
+import org.jellyfin.mobile.databinding.FragmentPlayerBinding
+import org.jellyfin.mobile.player.PlayerViewModel
+import org.jellyfin.mobile.player.shortvideo.ShortVideoItem
+import org.jellyfin.mobile.player.shortvideo.ShortVideoLibrary
+import org.jellyfin.mobile.player.shortvideo.ShortVideoRepository
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSort
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSource
+import org.jellyfin.mobile.player.source.JellyfinMediaSource
+import org.jellyfin.mobile.player.source.LocalJellyfinMediaSource
+import org.jellyfin.mobile.utils.dip
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.inject
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import androidx.lifecycle.viewModelScope
+import org.jellyfin.sdk.api.client.ApiClient
+
+@Suppress("TooManyFunctions", "LargeClass")
+class ShortVideoController(
+    private val fragment: PlayerFragment,
+    private val binding: FragmentPlayerBinding,
+    private val viewModel: PlayerViewModel,
+) : KoinComponent {
+    private val appPreferences: AppPreferences by inject()
+    private val apiClient: ApiClient by inject()
+    private val repository = ShortVideoRepository(apiClient)
+
+    private val context get() = binding.root.context
+    private val overlay get() = binding.shortVideoOverlay
+    private val playerView: PlayerView get() = binding.playerView
+
+    private var active = false
+    private var controlsVisible = true
+
+    private var source = ShortVideoSource(displayName = "")
+    private val items = mutableListOf<ShortVideoItem>()
+    private var currentIndex = 0
+    private var totalCount = 0
+    private var hasMore = false
+    private var loadingPage = false
+    private var targetItemId: UUID? = null
+    private var readyItemId: UUID? = null
+    private var lastRenderedMediaId: UUID? = null
+    private var pendingNextAfterPage = false
+
+    private var sourceJob: Job? = null
+    private var pageJob: Job? = null
+    private var sheetJob: Job? = null
+
+    // Zoom / aspect ratio
+    private var zoomScale = 1f
+    private var resizeModeIndex = 0
+
+    // Source sheet
+    private var sheetVisible = false
+    private var libraries: List<ShortVideoLibrary> = emptyList()
+    private val browseStack = mutableListOf<BrowseLevel>()
+    private var selectedSort = ShortVideoSort.RECENT
+    private var currentLevelVideoCount = 0
+
+    private class BrowseLevel(
+        val libraryId: UUID,
+        val folderId: UUID?,
+        val name: String,
+    )
+
+    // Gestures
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var gestureDetector: GestureDetector? = null
+    private var startX = 0f
+    private var startY = 0f
+    private var dragMode = DragMode.NONE
+    private var swipeDirectionNext = false
+    private var swipeTargetIndex = -1
+    private var swipeBaseTranslation = 0f
+    private var swipeStartedAtRest = false
+    private var isPressingSpeedUp = false
+    private var isHorizontalSeeking = false
+    private var seekStartPosition = 0L
+    private var seekTimeAccumulator = 0L
+    private var mediaDuration = 0L
+    private var isScrubbing = false
+
+    private enum class DragMode {
+        NONE,
+        HORIZONTAL,
+        VERTICAL,
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            if (!active) return
+            updateProgress()
+            handler.postDelayed(this, PROGRESS_UPDATE_INTERVAL_MS)
+        }
+    }
+
+    private val hideSeekOverlayAction = Runnable {
+        binding.seekOverlayLayout.isVisible = false
+    }
+
+    fun attach() {
+        gestureDetector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    setControlsVisible(!controlsVisible)
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    toggleZoomAt(e.x, e.y)
+                    return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    if (!appPreferences.exoPlayerAllowPressSpeedUp) return
+                    isPressingSpeedUp = true
+                    fragment.onPressSpeedUp(true)
+                }
+            },
+        )
+
+        wireOverlayViews()
+        observeState()
+    }
+
+    private fun observeState() {
+        val owner = fragment.viewLifecycleOwner
+        viewModel.queueManager.currentMediaSource.observe(owner) { mediaSource ->
+            if (active) onMediaSourceChanged(mediaSource)
+        }
+        viewModel.playerState.observe(owner) { state ->
+            if (!active) return@observe
+            if (state == Player.STATE_READY) {
+                val mediaSource = viewModel.mediaSourceOrNull ?: return@observe
+                if (mediaSource.itemId == targetItemId) onItemReady(mediaSource)
+            }
+            updatePlayPauseIcon()
+        }
+        viewModel.error.observe(owner) { message ->
+            if (active && !message.isNullOrBlank()) {
+                showStateCard(R.string.short_video_error_title, R.string.short_video_error_message)
+            }
+        }
+    }
+
+    fun activate() {
+        if (active) return
+        active = true
+        controlsVisible = true
+        selectedSort = appPreferences.shortVideoDefaultSource?.sort ?: ShortVideoSort.RECENT
+        resizeModeIndex = 0
+        applyResizeMode()
+        resetZoom()
+        itemCount = 0
+        overlay.shortRoot.isVisible = true
+        overlay.shortSwipeCard.isVisible = false
+        overlay.shortPlaceholderCard.isVisible = false
+        overlay.shortStateCard.isVisible = false
+        overlay.shortSourceSheet.isVisible = false
+        sheetVisible = false
+        hideSeekOverlayAction.run()
+        setControlsVisible(true)
+
+        viewModel.shortVideoEndedHandler = { handlePlaybackEnded() }
+        val defaultSource = appPreferences.shortVideoDefaultSource
+        if (defaultSource != null && defaultSource.isLibrary) {
+            loadSource(defaultSource)
+        } else {
+            useCurrentQueue()
+        }
+        handler.removeCallbacks(progressRunnable)
+        handler.post(progressRunnable)
+    }
+
+    fun deactivate() {
+        active = false
+        handler.removeCallbacks(progressRunnable)
+        sourceJob?.cancel()
+        pageJob?.cancel()
+        sheetJob?.cancel()
+        sourceJob = null
+        pageJob = null
+        sheetJob = null
+        closeSourceSheet()
+        hideSeekOverlayAction.run()
+        resetZoom()
+        resetResizeMode()
+        overlay.shortRoot.isVisible = false
+        overlay.shortPlaceholderCard.isVisible = false
+        overlay.shortSwipeCard.isVisible = false
+        overlay.shortStateCard.isVisible = false
+        handler.removeCallbacks(hideSeekOverlayAction)
+        viewModel.shortVideoEndedHandler = null
+    }
+
+    fun hideForPictureInPicture(hidden: Boolean) {
+        if (!active) return
+        overlay.shortRoot.isVisible = !hidden
+    }
+
+    fun handleBack(): Boolean {
+        if (!active) return false
+        if (sheetVisible) {
+            closeSourceSheet()
+            return true
+        }
+        fragment.exitShortVideoMode()
+        return true
+    }
+
+    // region Source loading
+
+    private fun useCurrentQueue() {
+        val (initialIds, initialIndex) = viewModel.queueManager.getInitialQueueSnapshot()
+        val (currentIds, currentQueueIndex) = viewModel.queueManager.getQueueSnapshot()
+        val ids = currentIds.ifEmpty { initialIds }
+        if (ids.isEmpty()) {
+            showStateCard(R.string.short_video_empty_title, R.string.short_video_empty_message)
+            return
+        }
+        val mediaSource = viewModel.mediaSourceOrNull
+        source = ShortVideoSource(displayName = context.getString(R.string.short_video_current_queue))
+        items.clear()
+        items.addAll(
+            ids.map { id ->
+                val media = mediaSource?.takeIf { it.itemId == id }
+                ShortVideoItem(id, media?.getName(context) ?: media?.item?.name, media?.item?.path)
+            },
+        )
+        totalCount = items.size
+        hasMore = false
+        val startIndex = ids.indexOf(mediaSource?.itemId).takeIf { it >= 0 }
+            ?: (if (currentIds.isNotEmpty()) currentQueueIndex else initialIndex).coerceIn(items.indices)
+        currentIndex = startIndex
+        queueManagerSetQueue(ids, startIndex, preferRemote = mediaSource !is LocalJellyfinMediaSource)
+
+        updateSourceChip()
+        updateIndexLabel()
+        val target = items[startIndex]
+        if (mediaSource?.itemId == target.id && viewModel.playerState.value == Player.STATE_READY) {
+            targetItemId = target.id
+            readyItemId = target.id
+            updateBottomInfo(mediaSource)
+            overlay.shortPlaceholderCard.isVisible = false
+            overlay.shortStateCard.isVisible = false
+            resetZoom()
+            viewModel.queueManager.prefetchNext()
+        } else {
+            targetItemId = target.id
+            readyItemId = null
+            showLoadingPlaceholder(target)
+            launchSwitch(startIndex)
+        }
+    }
+
+    private fun queueManagerSetQueue(ids: List<UUID>, index: Int, preferRemote: Boolean) {
+        viewModel.queueManager.setQueue(ids, index, preferRemote)
+    }
+
+    private fun loadSource(newSource: ShortVideoSource) {
+        sourceJob?.cancel()
+        pageJob?.cancel()
+        loadingPage = false
+        source = newSource
+        selectedSort = newSource.sort
+        items.clear()
+        currentIndex = 0
+        totalCount = 0
+        hasMore = false
+        targetItemId = null
+        readyItemId = null
+        updateSourceChip()
+        updateIndexLabel()
+        overlay.shortStateCard.isVisible = false
+        showLoadingPlaceholder(null)
+
+        val parentId = sourceParentId(newSource) ?: run {
+            showStateCard(R.string.short_video_error_title, R.string.short_video_error_message)
+            return
+        }
+        sourceJob = fragment.viewLifecycleOwner.lifecycleScope.launch {
+            val result = runCatching {
+                repository.getVideos(
+                    parentId = parentId,
+                    sort = newSource.sort,
+                    startIndex = 0,
+                    limit = PAGE_SIZE,
+                )
+            }
+            if (!active) return@launch
+            result.onSuccess { page ->
+                if (page.items.isEmpty()) {
+                    showStateCard(R.string.short_video_empty_title, R.string.short_video_empty_message)
+                    return@launch
+                }
+                items.addAll(page.items)
+                totalCount = page.totalCount
+                hasMore = items.size < totalCount
+                queueManagerSetQueue(items.map { it.id }, 0, preferRemote = true)
+                updateIndexLabel()
+                targetItemId = items[0].id
+                launchSwitch(0)
+            }.onFailure {
+                showStateCard(R.string.short_video_error_title, R.string.short_video_error_message)
+            }
+        }
+    }
+
+    private fun sourceParentId(source: ShortVideoSource): UUID? {
+        val raw = source.folderId ?: source.libraryId ?: return null
+        return runCatching { UUID.fromString(raw) }.getOrNull()
+    }
+
+    private fun launchSwitch(index: Int, playWhenReady: Boolean = true) {
+        val item = items.getOrNull(index) ?: return
+        viewModel.viewModelScope.launch {
+            val ok = viewModel.queueManager.jumpTo(
+                index = index,
+                playWhenReady = playWhenReady,
+                preferRemote = source.isLibrary,
+            )
+            if (!ok && active && targetItemId == item.id) {
+                showStateCard(R.string.short_video_error_title, R.string.short_video_error_message)
+            }
+        }
+    }
+
+    private fun switchToIndex(index: Int) {
+        val item = items.getOrNull(index) ?: return
+        if (index !in items.indices) return
+        currentIndex = index
+        targetItemId = item.id
+        readyItemId = null
+        resetZoom()
+        updateIndexLabel()
+        showLoadingPlaceholder(item)
+        maybeLoadMore()
+        launchSwitch(index)
+    }
+
+    private fun maybeLoadMore() {
+        if (!source.isLibrary || loadingPage || !hasMore) return
+        if (currentIndex < items.size - PAGE_LOAD_THRESHOLD) return
+        loadNextPage()
+    }
+
+    private fun loadNextPage() {
+        if (!source.isLibrary || loadingPage || !hasMore) return
+        val parentId = sourceParentId(source) ?: return
+        loadingPage = true
+        pageJob = fragment.viewLifecycleOwner.lifecycleScope.launch {
+            val result = runCatching {
+                repository.getVideos(
+                    parentId = parentId,
+                    sort = source.sort,
+                    startIndex = items.size,
+                    limit = PAGE_SIZE,
+                )
+            }
+            loadingPage = false
+            if (!active) return@launch
+            result.onSuccess { page ->
+                val known = items.mapTo(HashSet()) { it.id }
+                val fresh = page.items.filterNot { known.contains(it.id) }
+                val firstNewIndex = items.size
+                if (fresh.isNotEmpty()) {
+                    items.addAll(fresh)
+                    viewModel.queueManager.appendToQueue(fresh.map { it.id })
+                }
+                totalCount = page.totalCount.coerceAtLeast(items.size)
+                // shortcut: random sort may repeat items across pages; stop when a page yields nothing new
+                hasMore = items.size < totalCount && fresh.isNotEmpty()
+                updateIndexLabel()
+                if (pendingNextAfterPage) {
+                    pendingNextAfterPage = false
+                    if (fresh.isNotEmpty()) {
+                        switchToIndex(firstNewIndex)
+                    }
+                }
+            }.onFailure {
+                val wasPending = pendingNextAfterPage
+                hasMore = false
+                pendingNextAfterPage = false
+                if (wasPending) showStateCard(R.string.short_video_error_title, R.string.short_video_error_message)
+            }
+        }
+    }
+
+    private suspend fun handlePlaybackEnded(): Boolean {
+        if (source.isLibrary && currentIndex >= items.lastIndex && hasMore) {
+            pendingNextAfterPage = true
+            loadNextPage()
+            return true
+        }
+        return viewModel.queueManager.nextLoop()
+    }
+
+    private fun onMediaSourceChanged(mediaSource: JellyfinMediaSource) {
+        val id = mediaSource.itemId
+        if (id != lastRenderedMediaId) {
+            lastRenderedMediaId = id
+            resetZoom()
+        }
+        val index = items.indexOfFirst { it.id == id }
+        if (index >= 0 && index != currentIndex) {
+            currentIndex = index
+            updateIndexLabel()
+        }
+        if (id != targetItemId) {
+            targetItemId = id
+            readyItemId = null
+            updateBottomInfo(mediaSource)
+            showLoadingPlaceholder(items.getOrNull(index) ?: ShortVideoItem(id, mediaSource.getName(context), mediaSource.item?.path), mediaSource)
+        } else {
+            updateBottomInfo(mediaSource)
+            if (overlay.shortPlaceholderCard.isVisible) {
+                overlay.shortPlaceholderTitle.text = mediaSource.getName(context)
+            }
+        }
+    }
+
+    private fun onItemReady(mediaSource: JellyfinMediaSource) {
+        readyItemId = mediaSource.itemId
+        overlay.shortStateCard.isVisible = false
+        hideLoadingPlaceholder()
+        updateBottomInfo(mediaSource)
+        updatePlayPauseIcon()
+        maybeLoadMore()
+    }
+
+    // endregion
+
+    // region UI updates
+
+    private var itemCount = 0
+        get() = if (totalCount > 0) totalCount else items.size
+
+    private fun updateSourceChip() {
+        overlay.shortSourceName.text = source.displayName
+    }
+
+    private fun updateIndexLabel() {
+        val count = itemCount
+        overlay.shortIndex.text = if (items.isEmpty()) "" else "${currentIndex + 1} / $count"
+    }
+
+    private fun updateBottomInfo(mediaSource: JellyfinMediaSource?) {
+        val item = items.getOrNull(currentIndex)
+        overlay.shortTitle.text = mediaSource?.getName(context)?.takeIf { it.isNotBlank() }
+            ?: itemTitle(item)
+        overlay.shortSubtitle.text = source.displayName
+    }
+
+    private fun itemTitle(item: ShortVideoItem?): String {
+        if (item == null) return ""
+        return item.name?.takeIf { it.isNotBlank() }
+            ?: item.path?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
+    private fun showLoadingPlaceholder(item: ShortVideoItem?, mediaSource: JellyfinMediaSource? = null) {
+        val card = overlay.shortPlaceholderCard
+        card.animate().cancel()
+        card.alpha = 1f
+        card.translationY = 0f
+        card.isVisible = true
+        overlay.shortPlaceholderProgress.isVisible = true
+        overlay.shortPlaceholderTitle.text = mediaSource?.getName(context) ?: itemTitle(item)
+        overlay.shortPlaceholderSubtitle.text = source.displayName
+        overlay.shortStateCard.isVisible = false
+    }
+
+    private fun hideLoadingPlaceholder() {
+        val card = overlay.shortPlaceholderCard
+        if (!card.isVisible) return
+        card.animate().cancel()
+        card.animate()
+            .alpha(0f)
+            .setDuration(PLACEHOLDER_FADE_MS)
+            .withEndAction {
+                if (card.alpha == 0f) card.isVisible = false
+            }
+            .start()
+    }
+
+    private fun showStateCard(titleRes: Int, messageRes: Int) {
+        overlay.shortPlaceholderCard.isVisible = false
+        overlay.shortSwipeCard.isVisible = false
+        overlay.shortStateCard.isVisible = true
+        overlay.shortStateTitle.setText(titleRes)
+        overlay.shortStateMessage.setText(messageRes)
+    }
+
+    private fun setControlsVisible(visible: Boolean) {
+        controlsVisible = visible
+        overlay.shortTopBar.isVisible = visible
+        overlay.shortRightRail.isVisible = visible
+        overlay.shortBottomCard.isVisible = visible
+        overlay.shortZoomBadge.isVisible = visible && zoomScale > 1f
+    }
+
+    private fun updateProgress() {
+        val player = viewModel.playerOrNull ?: return
+        val duration = player.duration
+        val position = player.currentPosition.coerceAtLeast(0L)
+        if (!isScrubbing) {
+            val progress = if (duration > 0) ((position * SEEK_MAX) / duration).toInt() else 0
+            overlay.shortSeekbar.progress = progress.coerceIn(0, SEEK_MAX)
+            overlay.shortTime.text = if (duration > 0) {
+                "${formatTime(position)} / ${formatTime(duration)}"
+            } else {
+                formatTime(position)
+            }
+        }
+        updatePlayPauseIcon()
+    }
+
+    private fun updatePlayPauseIcon() {
+        val player = viewModel.playerOrNull
+        val showPause = player != null && (player.playWhenReady || player.isPlaying)
+        val icon = if (showPause) R.drawable.ic_pause_white_24dp else R.drawable.ic_play_white_24dp
+        val desc = if (showPause) R.string.short_video_pause else R.string.short_video_play
+        if (overlay.shortPlayPauseButton.tag != icon) {
+            overlay.shortPlayPauseButton.setImageResource(icon)
+            overlay.shortPlayPauseButton.contentDescription = context.getString(desc)
+            overlay.shortPlayPauseButton.tag = icon
+        }
+    }
+
+    private fun formatTime(timeMs: Long): String {
+        val totalSeconds = (timeMs / 1000).coerceAtLeast(0)
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
+    // endregion
+
+    // region Zoom / resize
+
+    private fun textureView(): android.view.TextureView? =
+        playerView.videoSurfaceView as? android.view.TextureView
+
+    private fun toggleZoomAt(x: Float, y: Float) {
+        val texture = textureView() ?: return
+        if (zoomScale > 1f) {
+            animateZoomTo(1f)
+            zoomScale = 1f
+            updateZoomBadge()
+            return
+        }
+        val videoLocation = IntArray(2).also(texture::getLocationInWindow)
+        val overlayLocation = IntArray(2).also(overlay.shortRoot::getLocationInWindow)
+        val rawX = x + overlayLocation[0] - videoLocation[0]
+        val rawY = y + overlayLocation[1] - videoLocation[1]
+        val inside = rawX in 0f..texture.width.toFloat() && rawY in 0f..texture.height.toFloat()
+        texture.pivotX = if (inside) rawX else texture.width / 2f
+        texture.pivotY = if (inside) rawY else texture.height / 2f
+        // Allow the scaled texture to draw outside the fitted video frame, clipped by the fullscreen view.
+        var parent = texture.parent as? ViewGroup
+        while (parent != null && parent !== playerView) {
+            parent.clipChildren = false
+            parent.clipToPadding = false
+            parent = parent.parent as? ViewGroup
+        }
+        zoomScale = DOUBLE_TAP_ZOOM
+        animateZoomTo(DOUBLE_TAP_ZOOM)
+        updateZoomBadge()
+    }
+
+    private fun animateZoomTo(scale: Float) {
+        val texture = textureView() ?: return
+        texture.animate().cancel()
+        texture.animate()
+            .scaleX(scale)
+            .scaleY(scale)
+            .setDuration(ZOOM_ANIMATION_MS)
+            .start()
+    }
+
+    private fun resetZoom() {
+        zoomScale = 1f
+        textureView()?.let { texture ->
+            texture.animate().cancel()
+            texture.scaleX = 1f
+            texture.scaleY = 1f
+            texture.pivotX = texture.width / 2f
+            texture.pivotY = texture.height / 2f
+        }
+        updateZoomBadge()
+    }
+
+    private fun updateZoomBadge() {
+        val zoomed = zoomScale > 1f
+        overlay.shortZoomBadge.isVisible = zoomed && controlsVisible
+        if (zoomed) {
+            overlay.shortZoomText.text = context.getString(R.string.short_video_zoom_level, formatZoom(zoomScale))
+        }
+    }
+
+    private fun formatZoom(scale: Float): String {
+        val rounded = scale.roundToInt()
+        return if (abs(scale - rounded) < 0.01f) rounded.toString() else String.format(Locale.US, "%.1f", scale)
+    }
+
+    private fun applyResizeMode() {
+        playerView.resizeMode = RESIZE_MODES[resizeModeIndex]
+        overlay.shortAspectButton.setImageResource(RESIZE_ICONS[resizeModeIndex])
+        overlay.shortAspectButton.contentDescription = context.getString(RESIZE_DESCRIPTIONS[resizeModeIndex])
+    }
+
+    private fun cycleResizeMode() {
+        resetZoom()
+        resizeModeIndex = (resizeModeIndex + 1) % RESIZE_MODES.size
+        applyResizeMode()
+    }
+
+    private fun resetResizeMode() {
+        playerView.resizeMode = RESIZE_MODES[0]
+    }
+
+    // endregion
+
+    // region Wiring
+
+    private fun wireOverlayViews() {
+        overlay.shortBackButton.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortNormalButton.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortStateBack.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortStateSwitch.setOnClickListener { openSourceSheet() }
+        overlay.shortSourceChip.setOnClickListener { openSourceSheet() }
+        overlay.shortAspectButton.setOnClickListener { cycleResizeMode() }
+        overlay.shortSpeedButton.setOnClickListener { showSpeedMenu() }
+        overlay.shortSubtitlesButton.setOnClickListener { showSubtitlesMenu() }
+        overlay.shortAudioButton.setOnClickListener { showAudioMenu() }
+        overlay.shortMoreButton.setOnClickListener { showMoreMenu() }
+        overlay.shortPlayPauseButton.setOnClickListener {
+            val player = viewModel.playerOrNull ?: return@setOnClickListener
+            if (player.isPlaying || player.playWhenReady) viewModel.pause() else viewModel.play()
+            updatePlayPauseIcon()
+        }
+        overlay.shortRoot.setOnTouchListener(::handleTouch)
+
+        overlay.shortSeekbar.setOnSeekBarChangeListener(
+            object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val duration = viewModel.playerOrNull?.duration ?: 0L
+                    if (duration > 0) {
+                        val position = duration * progress / SEEK_MAX
+                        overlay.shortTime.text = "${formatTime(position)} / ${formatTime(duration)}"
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isScrubbing = true
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    isScrubbing = false
+                    val player = viewModel.playerOrNull ?: return
+                    val duration = player.duration
+                    if (duration > 0 && seekBar != null) {
+                        player.seekTo(duration * seekBar.progress / SEEK_MAX)
+                    }
+                }
+            },
+        )
+
+        // Source sheet
+        overlay.shortSheetScrim.setOnClickListener { closeSourceSheet() }
+        overlay.shortSheetClose.setOnClickListener { closeSourceSheet() }
+        overlay.shortSheetUp.setOnClickListener { navigateUpSheet() }
+        overlay.shortSheetPlay.setOnClickListener { confirmSheetSource() }
+        overlay.shortSortRecent.setOnClickListener { selectSort(ShortVideoSort.RECENT) }
+        overlay.shortSortRandom.setOnClickListener { selectSort(ShortVideoSort.RANDOM) }
+        overlay.shortSortName.setOnClickListener { selectSort(ShortVideoSort.NAME) }
+        updateSortButtons()
+    }
+
+    private fun handleTouch(view: View, event: MotionEvent): Boolean {
+        gestureDetector?.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = event.x
+                startY = event.y
+                dragMode = DragMode.NONE
+                isHorizontalSeeking = false
+                seekTimeAccumulator = 0L
+                startSeekIfNeeded()
+            }
+            MotionEvent.ACTION_MOVE -> handleMove(event)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                handleGestureEnd(event)
+            }
+        }
+        return true
+    }
+
+    private fun handleMove(event: MotionEvent) {
+        val dx = event.x - startX
+        val dy = event.y - startY
+        if (dragMode == DragMode.NONE) {
+            if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                dragMode = if (abs(dx) > abs(dy) && appPreferences.exoPlayerAllowHorizontalGesture) {
+                    DragMode.HORIZONTAL
+                } else {
+                    DragMode.VERTICAL
+                }
+                if (dragMode == DragMode.VERTICAL && !beginVerticalDrag(dy)) {
+                    dragMode = DragMode.NONE
+                    return
+                }
+                if (dragMode == DragMode.HORIZONTAL) {
+                    isHorizontalSeeking = true
+                    binding.seekOverlayLayout.isVisible = true
+                }
+            } else {
+                return
+            }
+        }
+        when (dragMode) {
+            DragMode.HORIZONTAL -> updateHorizontalSeek(dx)
+            DragMode.VERTICAL -> {
+                val base = swipeBaseTranslation
+                overlay.shortSwipeCard.translationY = base + (event.y - startY)
+            }
+            DragMode.NONE -> Unit
+        }
+    }
+
+    private fun handleGestureEnd(event: MotionEvent) {
+        if (isPressingSpeedUp) {
+            isPressingSpeedUp = false
+            fragment.onPressSpeedUp(false)
+        }
+        when (dragMode) {
+            DragMode.HORIZONTAL -> finishHorizontalSeek(event.actionMasked == MotionEvent.ACTION_UP)
+            DragMode.VERTICAL -> finishVerticalDrag(event.actionMasked == MotionEvent.ACTION_UP, event.y - startY)
+            DragMode.NONE -> Unit
+        }
+        dragMode = DragMode.NONE
+        isHorizontalSeeking = false
+        seekTimeAccumulator = 0L
+    }
+
+    // endregion
+
+    // region Horizontal seek
+
+    private fun startSeekIfNeeded() {
+        val player = viewModel.playerOrNull ?: return
+        seekStartPosition = player.currentPosition
+        mediaDuration = player.duration.coerceAtLeast(0L)
+    }
+
+    private fun updateHorizontalSeek(dx: Float) {
+        val rawDelta = (-dx * 1000 / HORIZONTAL_SWIPE_DISTANCE_PER_SECOND).toLong()
+        val currentSeconds = abs(rawDelta / 1000f)
+        val acceleration = 1f + (currentSeconds / 30f) * (SEEK_ACCELERATION_FACTOR - 1f)
+        seekTimeAccumulator = (rawDelta * acceleration).toLong().let { value ->
+            val minSeek = -seekStartPosition
+            val maxSeek = if (mediaDuration > 0) mediaDuration - seekStartPosition else Long.MAX_VALUE
+            value.coerceIn(minSeek, maxSeek)
+        }
+        val totalSeconds = abs(seekTimeAccumulator / 1000)
+        val timeFormatted = String.format(Locale.US, "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
+        binding.seekOverlayText.text = if (seekTimeAccumulator >= 0) "+$timeFormatted" else "-$timeFormatted"
+        val targetPosition = (seekStartPosition + seekTimeAccumulator).coerceIn(0L, mediaDuration)
+        binding.seekPositionText.text = "${formatTime(targetPosition)} / ${formatTime(mediaDuration)}"
+        binding.seekOverlayProgress.max = SEEK_MAX
+        if (mediaDuration > 0) {
+            binding.seekOverlayProgress.progress = (targetPosition * SEEK_MAX / mediaDuration).toInt()
+        }
+        binding.seekOverlayImage.setImageResource(
+            if (seekTimeAccumulator >= 0) R.drawable.ic_fast_forward_black_32dp else R.drawable.ic_rewind_black_32dp,
+        )
+        binding.seekOverlayLayout.isVisible = true
+    }
+
+    private fun finishHorizontalSeek(apply: Boolean) {
+        if (apply && seekTimeAccumulator != 0L) {
+            viewModel.seekByOffset(seekTimeAccumulator)
+            binding.seekOverlayLayout.removeCallbacks(hideSeekOverlayAction)
+            handler.postDelayed(hideSeekOverlayAction, 250L)
+        } else {
+            hideSeekOverlayAction.run()
+        }
+    }
+
+    // endregion
+
+    // region Vertical paging
+
+    private fun beginVerticalDrag(dy: Float): Boolean {
+        if (items.isEmpty()) return false
+        val next = dy < 0
+        val targetIndex = if (next) nextIndex() else previousIndex()
+        if (targetIndex == null) {
+            if (next) maybeLoadMore()
+            return false
+        }
+        swipeDirectionNext = next
+        swipeTargetIndex = targetIndex
+        swipeStartedAtRest = overlay.shortPlaceholderCard.isVisible && !overlay.shortStateCard.isVisible
+        val height = overlay.shortRoot.height.toFloat()
+        swipeBaseTranslation = when {
+            swipeStartedAtRest -> 0f
+            next -> height
+            else -> -height
+        }
+        val targetItem = items.getOrNull(targetIndex) ?: return false
+        overlay.shortSwipeTitle.text = itemTitle(targetItem)
+        overlay.shortSwipeSubtitle.text = source.displayName
+        val card = overlay.shortSwipeCard
+        card.animate().cancel()
+        card.alpha = 1f
+        card.translationY = swipeBaseTranslation
+        card.isVisible = true
+        return true
+    }
+
+    private fun nextIndex(): Int? {
+        if (items.isEmpty()) return null
+        return when {
+            currentIndex < items.lastIndex -> currentIndex + 1
+            hasMore -> null
+            else -> 0
+        }
+    }
+
+    private fun previousIndex(): Int {
+        return if (currentIndex > 0) currentIndex - 1 else items.lastIndex
+    }
+
+    private fun finishVerticalDrag(apply: Boolean, dy: Float) {
+        if (swipeTargetIndex < 0) return
+        val card = overlay.shortSwipeCard
+        val height = overlay.shortRoot.height.toFloat()
+        val threshold = height * SWIPE_THRESHOLD_RATIO
+        val committed = apply &&
+            ((swipeDirectionNext && -dy > threshold) || (!swipeDirectionNext && dy > threshold))
+        val targetIndex = swipeTargetIndex
+        swipeTargetIndex = -1
+        if (committed) {
+            val targetItem = items.getOrNull(targetIndex)
+            if (targetItem != null) {
+                showLoadingPlaceholder(targetItem)
+            }
+            card.animate().cancel()
+            card.animate()
+                .translationY(0f)
+                .setDuration(SWIPE_ANIMATION_MS)
+                .withEndAction {
+                    card.isVisible = false
+                    if (active) switchToIndex(targetIndex)
+                }
+                .start()
+        } else {
+            val restore = swipeBaseTranslation
+            card.animate().cancel()
+            card.animate()
+                .translationY(restore)
+                .setDuration(SWIPE_ANIMATION_MS)
+                .withEndAction {
+                    card.isVisible = false
+                }
+                .start()
+        }
+    }
+
+    // endregion
+
+    // region Menus
+
+    private fun showSpeedMenu() {
+        val menu = PopupMenu(context, overlay.shortSpeedButton)
+        val currentSpeed = viewModel.playerOrNull?.playbackParameters?.speed ?: 1f
+        for (step in SPEED_MIN..SPEED_MAX) {
+            val speed = step * SPEED_STEP
+            menu.menu.add(MENU_SPEED_GROUP, step, Menu.NONE, "${speed}x").isChecked = abs(speed - currentSpeed) < 0.01f
+        }
+        menu.menu.setGroupCheckable(MENU_SPEED_GROUP, true, true)
+        menu.setOnMenuItemClickListener { item: MenuItem ->
+            fragment.onSpeedSelected(item.itemId * SPEED_STEP)
+            true
+        }
+        menu.show()
+    }
+
+    private fun showSubtitlesMenu() {
+        val mediaSource = viewModel.mediaSourceOrNull ?: return
+        val menu = PopupMenu(context, overlay.shortSubtitlesButton)
+        menu.menu.add(MENU_SUBTITLE_GROUP, -1, Menu.NONE, context.getString(R.string.menu_item_none)).apply {
+            isChecked = mediaSource.selectedSubtitleStream == null
+        }
+        mediaSource.subtitleStreams.forEach { stream ->
+            val title = stream.displayTitle ?: "${stream.language} (${stream.codec})"
+            menu.menu.add(MENU_SUBTITLE_GROUP, stream.index, Menu.NONE, title).apply {
+                isChecked = mediaSource.selectedSubtitleStream === stream
+            }
+        }
+        menu.menu.setGroupCheckable(MENU_SUBTITLE_GROUP, true, true)
+        menu.setOnMenuItemClickListener { item: MenuItem ->
+            fragment.onSubtitleSelected(item.itemId) {}
+            true
+        }
+        menu.show()
+    }
+
+    private fun showAudioMenu() {
+        val mediaSource = viewModel.mediaSourceOrNull ?: return
+        if (mediaSource.audioStreams.isEmpty()) return
+        val menu = PopupMenu(context, overlay.shortAudioButton)
+        mediaSource.audioStreams.forEach { stream ->
+            val title = stream.displayTitle ?: "${stream.language} (${stream.codec})"
+            menu.menu.add(MENU_AUDIO_GROUP, stream.index, Menu.NONE, title).apply {
+                isChecked = mediaSource.selectedAudioStream === stream
+            }
+        }
+        menu.menu.setGroupCheckable(MENU_AUDIO_GROUP, true, true)
+        menu.setOnMenuItemClickListener { item: MenuItem ->
+            fragment.onAudioTrackSelected(item.itemId) {}
+            true
+        }
+        menu.show()
+    }
+
+    private fun showMoreMenu() {
+        val menu = PopupMenu(context, overlay.shortMoreButton)
+        menu.menu.add(MENU_MORE_GROUP, MENU_ITEM_SWITCH_SOURCE, Menu.NONE, R.string.short_video_switch_source)
+        menu.menu.add(MENU_MORE_GROUP, MENU_ITEM_NORMAL_MODE, Menu.NONE, R.string.short_video_normal_mode)
+        menu.setOnMenuItemClickListener { item: MenuItem ->
+            when (item.itemId) {
+                MENU_ITEM_SWITCH_SOURCE -> openSourceSheet()
+                MENU_ITEM_NORMAL_MODE -> fragment.exitShortVideoMode()
+            }
+            true
+        }
+        menu.show()
+    }
+
+    // endregion
+
+    // region Source sheet
+
+    private fun openSourceSheet() {
+        sheetVisible = true
+        overlay.shortSourceSheet.isVisible = true
+        selectedSort = source.sort.takeIf { source.isLibrary } ?: selectedSort
+        updateSortButtons()
+        showLibrariesRoot()
+    }
+
+    private fun closeSourceSheet() {
+        sheetVisible = false
+        sheetJob?.cancel()
+        overlay.shortSourceSheet.isVisible = false
+    }
+
+    private fun showLibrariesRoot() {
+        browseStack.clear()
+        overlay.shortSheetBreadcrumb.isVisible = false
+        overlay.shortSheetScope.isVisible = false
+        overlay.shortSheetList.removeAllViews()
+        overlay.shortSheetSummary.text = ""
+        overlay.shortSheetPlay.isEnabled = false
+        overlay.shortSheetPlay.alpha = DISABLED_ALPHA
+        overlay.shortDefaultSwitch.isChecked = false
+        currentLevelVideoCount = 0
+        sheetJob?.cancel()
+        if (libraries.isEmpty()) {
+            setSheetLoading(true)
+            sheetJob = fragment.viewLifecycleOwner.lifecycleScope.launch {
+                val result = runCatching { repository.getLibraries() }
+                if (!sheetVisible) return@launch
+                setSheetLoading(false)
+                result.onSuccess { libs ->
+                    libraries = libs
+                    renderLibraryRows()
+                }.onFailure {
+                    addSheetMessage(context.getString(R.string.short_video_error_message))
+                }
+            }
+        } else {
+            renderLibraryRows()
+        }
+    }
+
+    private fun renderLibraryRows() {
+        val list = overlay.shortSheetList
+        list.removeAllViews()
+        libraries.forEach { library ->
+            list.addView(
+                sheetRow(
+                    iconRes = R.drawable.ic_folder_white_24dp,
+                    title = library.name,
+                    showChevron = true,
+                ) {
+                    enterLibrary(library)
+                },
+            )
+        }
+        list.addView(
+            sheetRow(
+                iconRes = R.drawable.ic_playlist,
+                title = context.getString(R.string.short_video_current_queue),
+                showChevron = false,
+            ) {
+                closeSourceSheet()
+                useCurrentQueue()
+            },
+        )
+    }
+
+    private fun enterLibrary(library: ShortVideoLibrary) {
+        browseStack.clear()
+        browseStack.add(BrowseLevel(library.id, null, library.name))
+        selectedSort = source.sort.takeIf { source.isLibrary } ?: selectedSort
+        updateSortButtons()
+        loadCurrentLevel()
+    }
+
+    private fun navigateUpSheet() {
+        if (browseStack.size <= 1) {
+            showLibrariesRoot()
+        } else {
+            browseStack.removeAt(browseStack.lastIndex)
+            loadCurrentLevel()
+        }
+    }
+
+    private fun loadCurrentLevel() {
+        val level = browseStack.lastOrNull() ?: return showLibrariesRoot()
+        overlay.shortSheetBreadcrumb.isVisible = true
+        overlay.shortSheetScope.isVisible = true
+        overlay.shortSheetPath.text = browseStack.joinToString(" / ") { it.name }
+        overlay.shortSheetScopeTitle.text = context.getString(R.string.short_video_scope_title, level.name)
+        overlay.shortSheetScopeSubtitle.text = ""
+        overlay.shortSheetList.removeAllViews()
+        overlay.shortSheetSummary.text = ""
+        overlay.shortSheetPlay.isEnabled = false
+        overlay.shortSheetPlay.alpha = DISABLED_ALPHA
+        currentLevelVideoCount = 0
+        val storedDefault = appPreferences.shortVideoDefaultSource
+        overlay.shortDefaultSwitch.isChecked = storedDefault != null &&
+            storedDefault.libraryId == level.libraryId.toString() &&
+            storedDefault.folderId == level.folderId?.toString()
+
+        setSheetLoading(true)
+        sheetJob?.cancel()
+        sheetJob = fragment.viewLifecycleOwner.lifecycleScope.launch {
+            val parentId = level.folderId ?: level.libraryId
+            val foldersResult = runCatching { repository.getFolders(parentId) }
+            val videosResult = runCatching {
+                repository.getVideos(parentId, selectedSort, 0, 1)
+            }
+            if (!sheetVisible) return@launch
+            setSheetLoading(false)
+            val list = overlay.shortSheetList
+            list.removeAllViews()
+            foldersResult.onSuccess { folders ->
+                folders.forEach { folder ->
+                    val folderId = folder.id ?: return@forEach
+                    list.addView(
+                        sheetRow(
+                            iconRes = R.drawable.ic_folder_white_24dp,
+                            title = folder.name.orEmpty(),
+                            showChevron = true,
+                        ) {
+                            browseStack.add(BrowseLevel(level.libraryId, folderId, folder.name.orEmpty()))
+                            loadCurrentLevel()
+                        },
+                    )
+                }
+            }.onFailure {
+                addSheetMessage(context.getString(R.string.short_video_error_message))
+            }
+            videosResult.onSuccess { page ->
+                currentLevelVideoCount = page.totalCount
+                val countText = context.getString(R.string.short_video_scope_subtitle, page.totalCount)
+                overlay.shortSheetScopeSubtitle.text = countText
+                overlay.shortSheetSummary.text = countText
+                overlay.shortSheetPlay.isEnabled = page.totalCount > 0
+                overlay.shortSheetPlay.alpha = if (page.totalCount > 0) 1f else DISABLED_ALPHA
+            }.onFailure {
+                overlay.shortSheetScopeSubtitle.text = context.getString(R.string.short_video_error_title)
+                overlay.shortSheetSummary.text = ""
+            }
+        }
+    }
+
+    private fun confirmSheetSource() {
+        val level = browseStack.lastOrNull() ?: return
+        if (currentLevelVideoCount <= 0) return
+        val candidate = ShortVideoSource(
+            libraryId = level.libraryId.toString(),
+            folderId = level.folderId?.toString(),
+            displayName = browseStack.joinToString(" / ") { it.name },
+            sort = selectedSort,
+        )
+        val storedDefault = appPreferences.shortVideoDefaultSource
+        if (overlay.shortDefaultSwitch.isChecked) {
+            appPreferences.shortVideoDefaultSource = candidate
+        } else if (
+            storedDefault != null &&
+            storedDefault.libraryId == candidate.libraryId &&
+            storedDefault.folderId == candidate.folderId
+        ) {
+            appPreferences.shortVideoDefaultSource = null
+        }
+        closeSourceSheet()
+        loadSource(candidate)
+    }
+
+    private fun selectSort(sort: ShortVideoSort) {
+        if (selectedSort == sort) return
+        selectedSort = sort
+        updateSortButtons()
+        if (sheetVisible && browseStack.isNotEmpty()) {
+            // Re-count is unnecessary; only the playback order changes.
+            updateSortButtons()
+        }
+    }
+
+    private fun updateSortButtons() {
+        setSortButtonState(overlay.shortSortRecent, selectedSort == ShortVideoSort.RECENT)
+        setSortButtonState(overlay.shortSortRandom, selectedSort == ShortVideoSort.RANDOM)
+        setSortButtonState(overlay.shortSortName, selectedSort == ShortVideoSort.NAME)
+    }
+
+    private fun setSortButtonState(button: ImageButton, selected: Boolean) {
+        val color = ContextCompat.getColor(
+            context,
+            if (selected) R.color.jellyfin_accent else android.R.color.white,
+        )
+        button.setColorFilter(if (selected) color else Color.argb(150, 255, 255, 255))
+    }
+
+    private fun setSheetLoading(loading: Boolean) {
+        overlay.shortSheetProgress.isVisible = loading
+    }
+
+    private fun addSheetMessage(message: String) {
+        val textView = TextView(context).apply {
+            text = message
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, resources.dip(16), 0, resources.dip(16))
+        }
+        overlay.shortSheetList.addView(textView)
+    }
+
+    private fun sheetRow(
+        iconRes: Int,
+        title: String,
+        showChevron: Boolean,
+        onClick: () -> Unit,
+    ): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.short_video_row_bg)
+            isClickable = true
+            isFocusable = true
+            setPadding(resources.dip(10), resources.dip(10), resources.dip(10), resources.dip(10))
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = resources.dip(6)
+            }
+        }
+        row.addView(
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(resources.dip(22), resources.dip(22))
+            },
+        )
+        row.addView(
+            TextView(context).apply {
+                text = title
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = resources.dip(10)
+                }
+            },
+        )
+        if (showChevron) {
+            row.addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_chevron_right_white_24dp)
+                    layoutParams = LinearLayout.LayoutParams(resources.dip(20), resources.dip(20))
+                },
+            )
+        }
+        return row
+    }
+
+    // endregion
+
+    companion object {
+        private const val PAGE_SIZE = 20
+        private const val PAGE_LOAD_THRESHOLD = 3
+        private const val SEEK_MAX = 1000
+        private const val DOUBLE_TAP_ZOOM = 2f
+        private const val ZOOM_ANIMATION_MS = 180L
+        private const val PLACEHOLDER_FADE_MS = 180L
+        private const val SWIPE_ANIMATION_MS = 160L
+        private const val SWIPE_THRESHOLD_RATIO = 0.2f
+        private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
+        private const val DISABLED_ALPHA = 0.4f
+        private const val HORIZONTAL_SWIPE_DISTANCE_PER_SECOND = 20
+        private const val SEEK_ACCELERATION_FACTOR = 5.0f
+        private const val SPEED_STEP = 0.25f
+        private const val SPEED_MIN = 2
+        private const val SPEED_MAX = 8
+        private const val MENU_SPEED_GROUP = 1
+        private const val MENU_SUBTITLE_GROUP = 2
+        private const val MENU_AUDIO_GROUP = 3
+        private const val MENU_MORE_GROUP = 4
+        private const val MENU_ITEM_SWITCH_SOURCE = 1
+        private const val MENU_ITEM_NORMAL_MODE = 2
+        private val RESIZE_MODES = listOf(
+            AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+            AspectRatioFrameLayout.RESIZE_MODE_FILL,
+        )
+        private val RESIZE_ICONS = listOf(
+            R.drawable.ic_fit_white_24dp,
+            R.drawable.ic_crop_white_24dp,
+            R.drawable.ic_stretch_white_24dp,
+        )
+        private val RESIZE_DESCRIPTIONS = listOf(
+            R.string.short_video_aspect_fit,
+            R.string.short_video_aspect_zoom,
+            R.string.short_video_aspect_stretch,
+        )
+    }
+}
