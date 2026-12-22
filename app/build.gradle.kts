@@ -35,7 +35,8 @@ android {
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionName = project.getVersionName()
-        versionCode = getVersionCode(versionName!!)
+        // Earlier fork builds used 2.8.0-fork.* (code 2080006); offset keeps new releases upgrade-compatible.
+        versionCode = getVersionCode(versionName!!) + 1_000_000
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
