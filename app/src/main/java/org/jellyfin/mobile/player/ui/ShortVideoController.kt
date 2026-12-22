@@ -963,7 +963,7 @@ class ShortVideoController(
     }
 
     private fun updateHorizontalSeek(dx: Float) {
-        val rawDelta = (-dx * 1000 / HORIZONTAL_SWIPE_DISTANCE_PER_SECOND).toLong()
+        val rawDelta = (dx * 1000 / HORIZONTAL_SWIPE_DISTANCE_PER_SECOND).toLong()
         val currentSeconds = abs(rawDelta / 1000f)
         val acceleration = 1f + (currentSeconds / 30f) * (SEEK_ACCELERATION_FACTOR - 1f)
         seekTimeAccumulator = (rawDelta * acceleration).toLong().let { value ->
