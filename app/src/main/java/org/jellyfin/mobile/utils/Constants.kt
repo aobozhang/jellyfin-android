@@ -145,6 +145,7 @@ object Constants {
     // Video player intent extras
     const val EXTRA_MEDIA_PLAY_OPTIONS = "org.jellyfin.mobile.MEDIA_PLAY_OPTIONS"
     const val EXTRA_WEB_PREFERENCES = "org.jellyfin.mobile.WEB_PREFERENCES"
+    const val EXTRA_SHORT_VIDEO_SOURCE = "org.jellyfin.mobile.SHORT_VIDEO_SOURCE"
 
     // External player result actions
     const val MPV_PLAYER_RESULT_ACTION = "is.xyz.mpv.MPVActivity.result"

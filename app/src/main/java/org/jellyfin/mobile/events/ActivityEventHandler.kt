@@ -66,6 +66,12 @@ class ActivityEventHandler(
                 }
                 supportFragmentManager.addFragment<PlayerFragment>(args)
             }
+            is ActivityEvent.LaunchShortVideo -> {
+                val args = Bundle().apply {
+                    putParcelable(Constants.EXTRA_SHORT_VIDEO_SOURCE, event.source)
+                }
+                supportFragmentManager.addFragment<PlayerFragment>(args)
+            }
             is ActivityEvent.OpenUrl -> {
                 try {
                     val intent = Intent(Intent.ACTION_VIEW, event.uri.toUri())

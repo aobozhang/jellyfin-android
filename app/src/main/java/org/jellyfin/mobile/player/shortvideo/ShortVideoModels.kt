@@ -1,5 +1,7 @@
 package org.jellyfin.mobile.player.shortvideo
 
+import android.os.Parcelable
+import kotlinx.parcelize.Parcelize
 import kotlinx.serialization.Serializable
 import org.jellyfin.sdk.model.api.CollectionType
 import java.util.UUID
@@ -11,13 +13,14 @@ enum class ShortVideoSort {
     NAME,
 }
 
+@Parcelize
 @Serializable
 data class ShortVideoSource(
     val libraryId: String? = null,
     val folderId: String? = null,
     val displayName: String,
     val sort: ShortVideoSort = ShortVideoSort.RECENT,
-) {
+) : Parcelable {
     val isLibrary: Boolean get() = libraryId != null
 }
 

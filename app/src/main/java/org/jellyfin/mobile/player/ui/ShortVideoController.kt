@@ -189,11 +189,11 @@ class ShortVideoController(
         }
     }
 
-    fun activate() {
+    fun activate(sourceOverride: ShortVideoSource? = null) {
         if (active) return
         active = true
         controlsVisible = true
-        selectedSort = appPreferences.shortVideoDefaultSource?.sort ?: ShortVideoSort.RECENT
+        selectedSort = (sourceOverride ?: appPreferences.shortVideoDefaultSource)?.sort ?: ShortVideoSort.RECENT
         resizeModeIndex = 0
         applyResizeMode()
         resetPageVisuals()
@@ -210,10 +210,10 @@ class ShortVideoController(
 
         viewModel.shortVideoEndedHandler = { handlePlaybackEnded() }
         val defaultSource = appPreferences.shortVideoDefaultSource
-        if (defaultSource != null && defaultSource.isLibrary) {
-            loadSource(defaultSource)
-        } else {
-            useCurrentQueue()
+        when {
+            sourceOverride != null -> loadSource(sourceOverride)
+            defaultSource != null && defaultSource.isLibrary -> loadSource(defaultSource)
+            else -> useCurrentQueue()
         }
         handler.removeCallbacks(progressRunnable)
         handler.post(progressRunnable)
@@ -252,7 +252,7 @@ class ShortVideoController(
             closeSourceSheet()
             return true
         }
-        fragment.exitShortVideoMode()
+        fragment.onShortVideoBack()
         return true
     }
 
@@ -754,9 +754,9 @@ class ShortVideoController(
     // region Wiring
 
     private fun wireOverlayViews() {
-        overlay.shortBackButton.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortBackButton.setOnClickListener { fragment.onShortVideoBack() }
         overlay.shortNormalButton.setOnClickListener { fragment.exitShortVideoMode() }
-        overlay.shortStateBack.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortStateBack.setOnClickListener { fragment.onShortVideoBack() }
         overlay.shortStateSwitch.setOnClickListener { openSourceSheet() }
         overlay.shortSourceChip.setOnClickListener { openSourceSheet() }
         overlay.shortAspectButton.setOnClickListener { cycleResizeMode() }

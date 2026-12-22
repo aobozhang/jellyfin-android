@@ -40,6 +40,7 @@ import org.jellyfin.mobile.player.PlayerException
 import org.jellyfin.mobile.player.PlayerViewModel
 import org.jellyfin.mobile.player.interaction.PlayOptions
 import org.jellyfin.mobile.player.interaction.PlayerWebPreferences
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSource
 import org.jellyfin.mobile.player.ui.playermenuhelper.PlayerMenuHelper
 import org.jellyfin.mobile.utils.AndroidVersion
 import org.jellyfin.mobile.utils.BackPressInterceptor
@@ -79,6 +80,8 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     private var shortVideoController: ShortVideoController? = null
     private var restoreControllerOnExit = true
     private var restoreResizeModeOnExit = AspectRatioFrameLayout.RESIZE_MODE_FIT
+    private var shortVideoSource: ShortVideoSource? = null
+    private var openedFromWebShortVideo = false
 
     private lateinit var playerFullscreenHelper: PlayerFullscreenHelper
     lateinit var playerLockScreenHelper: PlayerLockScreenHelper
@@ -102,6 +105,12 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
 
         val window = requireActivity().window
         playerFullscreenHelper = PlayerFullscreenHelper(window)
+
+        shortVideoSource = requireArguments().getParcelableCompat<ShortVideoSource>(Constants.EXTRA_SHORT_VIDEO_SOURCE)
+        if (shortVideoSource != null) {
+            openedFromWebShortVideo = true
+            viewModel.setShortVideoMode(true)
+        }
 
         // Observe ViewModel
         viewModel.player.observe(this) { player ->
@@ -142,6 +151,7 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         // Handle fragment arguments, extract playback options and start playback
         lifecycleScope.launch {
             val context = requireContext()
+            if (shortVideoSource != null) return@launch
             val playOptions = requireArguments().getParcelableCompat<PlayOptions>(Constants.EXTRA_MEDIA_PLAY_OPTIONS)
             val preferences = requireArguments().getParcelableCompat<PlayerWebPreferences>(Constants.EXTRA_WEB_PREFERENCES)
             if (playOptions == null) {
@@ -246,9 +256,10 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         }
         shortVideoController = ShortVideoController(this, playerBinding, viewModel).also { it.attach() }
         if (viewModel.isShortVideoMode) {
-            playerView.useController = false
-            playerFullscreenHelper.enableFullscreen()
-            shortVideoController?.activate()
+            restoreControllerOnExit = playerView.useController
+            restoreResizeModeOnExit = playerView.resizeMode
+            applyShortVideoModeUi()
+            shortVideoController?.activate(shortVideoSource)
         }
     }
 
@@ -257,8 +268,14 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
     private fun enterShortVideoMode() {
         if (viewModel.isShortVideoMode) return
         viewModel.setShortVideoMode(true)
+        openedFromWebShortVideo = false
         restoreControllerOnExit = playerView.useController
         restoreResizeModeOnExit = playerView.resizeMode
+        applyShortVideoModeUi()
+        shortVideoController?.activate()
+    }
+
+    private fun applyShortVideoModeUi() {
         playerView.useController = false
         playerLockScreenHelper.hideUnlockButton()
         playerMenus?.dismissPlaybackInfo()
@@ -266,12 +283,20 @@ class PlayerFragment : Fragment(), BackPressInterceptor {
         requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         playerFullscreenHelper.enableFullscreen()
         loadingIndicator.isVisible = false
-        shortVideoController?.activate()
+    }
+
+    fun onShortVideoBack() {
+        if (openedFromWebShortVideo) {
+            parentFragmentManager.popBackStack()
+        } else {
+            exitShortVideoMode()
+        }
     }
 
     fun exitShortVideoMode() {
         if (!viewModel.isShortVideoMode) return
         viewModel.setShortVideoMode(false)
+        openedFromWebShortVideo = false
         shortVideoController?.deactivate()
         playerView.resizeMode = restoreResizeModeOnExit
         requireActivity().requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED

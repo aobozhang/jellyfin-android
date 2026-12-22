@@ -208,4 +208,5 @@
     <string name="short_video_sort_recent">Recently added</string>
     <string name="short_video_sort_random">Random</string>
     <string name="short_video_sort_name">Name</string>
+    <string name="short_video_menu_action">Play short video</string>
 </resources>

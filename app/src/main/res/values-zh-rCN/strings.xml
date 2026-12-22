@@ -169,4 +169,5 @@
     <string name="download_location_inaccessible">无法访问下载地址</string>
     <string name="download_location_inaccessible_description">当前选择的下载位置已无法访问。请选择其他文件夹以继续下载。</string>
     <string name="pref_exoplayer_direct_play_ass_description">使用实验性的客户端字幕渲染，可能并非始终有效</string>
+    <string name="short_video_menu_action">短视频播放</string>
 </resources>

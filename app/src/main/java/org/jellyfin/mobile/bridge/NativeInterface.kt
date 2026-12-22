@@ -16,9 +16,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import org.jellyfin.mobile.BuildConfig
+import org.jellyfin.mobile.R
+import org.jellyfin.mobile.app.AppPreferences
 import org.jellyfin.mobile.events.ActivityEvent
 import org.jellyfin.mobile.events.ActivityEventHandler
 import org.jellyfin.mobile.player.deviceprofile.DeviceProfileBuilder
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSort
+import org.jellyfin.mobile.player.shortvideo.ShortVideoSource
 import org.jellyfin.mobile.utils.Constants
 import org.jellyfin.mobile.utils.Constants.EXTRA_ALBUM
 import org.jellyfin.mobile.utils.Constants.EXTRA_ARTIST
@@ -36,6 +40,7 @@ import org.jellyfin.mobile.webapp.RemoteVolumeProvider
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.util.AuthorizationHeaderBuilder
 import org.jellyfin.sdk.model.serializer.toUUID
+import org.jellyfin.sdk.model.serializer.toUUIDOrNull
 import org.json.JSONArray
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
@@ -48,6 +53,7 @@ class NativeInterface(private val context: Context) : KoinComponent {
     private val activityEventHandler: ActivityEventHandler = get()
     private val remoteVolumeProvider: RemoteVolumeProvider by inject()
     private val deviceProfileBuilder: DeviceProfileBuilder by inject()
+    private val appPreferences: AppPreferences by inject()
 
     @SuppressLint("HardwareIds")
     @JavascriptInterface
@@ -167,6 +173,27 @@ class NativeInterface(private val context: Context) : KoinComponent {
     fun openDownloadManager() {
         emitEvent(ActivityEvent.OpenDownloads)
     }
+
+    @JavascriptInterface
+    fun getShortVideoMenuLabel(): String = context.getString(R.string.short_video_menu_action)
+
+    @JavascriptInterface
+    fun openShortVideo(libraryId: String?, folderId: String?, displayName: String?) {
+        val resolvedLibraryId = parseUuid(libraryId) ?: parseUuid(folderId) ?: return
+        val source = ShortVideoSource(
+            libraryId = resolvedLibraryId.toString(),
+            folderId = parseUuid(folderId)?.toString(),
+            displayName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: context.getString(R.string.short_video_mode),
+            sort = appPreferences.shortVideoDefaultSource?.sort ?: ShortVideoSort.RECENT,
+        )
+        emitEvent(ActivityEvent.LaunchShortVideo(source))
+    }
+
+    private fun parseUuid(raw: String?): UUID? = raw
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.toUUIDOrNull()
 
     @JavascriptInterface
     fun openClientSettings() {
