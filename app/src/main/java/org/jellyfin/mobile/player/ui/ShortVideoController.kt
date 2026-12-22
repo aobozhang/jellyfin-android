@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
@@ -110,9 +111,11 @@ class ShortVideoController(
     private var swipeDirectionNext = false
     private var swipeTargetIndex = -1
     private var swipeBaseTranslation = 0f
+    private var swipeProgress = 0f
     private var swipeCommitted = false
     private var swipeAnimating = false
     private var swipeGeneration = 0
+    private var velocityTracker: VelocityTracker? = null
     private var isPressingSpeedUp = false
     private var isHorizontalSeeking = false
     private var seekStartPosition = 0L
@@ -814,9 +817,14 @@ class ShortVideoController(
                 dragMode = DragMode.NONE
                 isHorizontalSeeking = false
                 seekTimeAccumulator = 0L
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                 startSeekIfNeeded()
             }
-            MotionEvent.ACTION_MOVE -> handleMove(event)
+            MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
+                handleMove(event)
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 handleGestureEnd(event)
             }
@@ -862,15 +870,20 @@ class ShortVideoController(
             isPressingSpeedUp = false
             fragment.onPressSpeedUp(false)
         }
+        val tracker = velocityTracker
+        tracker?.computeCurrentVelocity(VELOCITY_UNITS)
+        val yVelocity = tracker?.yVelocity ?: 0f
         when (dragMode) {
             DragMode.HORIZONTAL -> finishHorizontalSeek(event.actionMasked == MotionEvent.ACTION_UP)
             DragMode.VERTICAL -> {
                 if (!swipeCommitted) {
-                    finishVerticalDrag(event.actionMasked == MotionEvent.ACTION_UP, event.y - startY)
+                    finishVerticalDrag(event.actionMasked == MotionEvent.ACTION_UP, event.y - startY, yVelocity)
                 }
             }
             DragMode.ZOOM_PAN, DragMode.NONE -> Unit
         }
+        tracker?.recycle()
+        velocityTracker = null
         dragMode = DragMode.NONE
         swipeCommitted = false
         isHorizontalSeeking = false
@@ -929,6 +942,7 @@ class ShortVideoController(
         swipeAnimating = false
         swipeCommitted = false
         swipeTargetIndex = -1
+        swipeProgress = 0f
         swipeGeneration++
         listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
             view.animate().cancel()
@@ -992,6 +1006,7 @@ class ShortVideoController(
         swipeDirectionNext = next
         swipeTargetIndex = targetIndex
         swipeCommitted = false
+        swipeProgress = 0f
         swipeBaseTranslation = if (next) height else -height
         preparePageForDrag()
         overlay.shortSwipeTitle.text = itemTitle(targetItem)
@@ -1018,21 +1033,24 @@ class ShortVideoController(
         return if (currentIndex > 0) currentIndex - 1 else items.lastIndex
     }
 
+    private fun swipeFade(progress: Float): Float =
+        (progress / SWIPE_FADE_RATIO).coerceIn(0f, 1f) * SWIPE_FADE_AT_THRESHOLD
+
     private fun updateVerticalDrag(dyRaw: Float) {
         if (swipeTargetIndex < 0 || swipeCommitted) return
         val height = overlay.shortRoot.height.toFloat()
         if (height <= 0f) return
         val dy = if (swipeDirectionNext) dyRaw.coerceIn(-height, 0f) else dyRaw.coerceIn(0f, height)
         val progress = abs(dy) / height
-        val fade = (progress / SWIPE_THRESHOLD_RATIO).coerceIn(0f, 1f) * SWIPE_FADE_AT_THRESHOLD
-        applyPageDrag(dy, 1f - fade)
+        swipeProgress = progress
+        applyPageDrag(dy, 1f - swipeFade(progress))
         overlay.shortSwipeCard.translationY = swipeBaseTranslation + dy
         if (progress >= SWIPE_THRESHOLD_RATIO) {
             commitVerticalDrag(swipeTargetIndex, swipeDirectionNext)
         }
     }
 
-    private fun finishVerticalDrag(apply: Boolean, dyRaw: Float) {
+    private fun finishVerticalDrag(apply: Boolean, dyRaw: Float, yVelocity: Float) {
         if (swipeTargetIndex < 0 || swipeAnimating) return
         val height = overlay.shortRoot.height.toFloat()
         if (height <= 0f) {
@@ -1041,9 +1059,14 @@ class ShortVideoController(
         }
         val dy = if (swipeDirectionNext) dyRaw.coerceIn(-height, 0f) else dyRaw.coerceIn(0f, height)
         val progress = abs(dy) / height
-        if (apply && progress >= SWIPE_THRESHOLD_RATIO) {
-            val fade = (progress / SWIPE_THRESHOLD_RATIO).coerceIn(0f, 1f) * SWIPE_FADE_AT_THRESHOLD
-            applyPageDrag(dy, 1f - fade)
+        swipeProgress = progress
+        val flingInSwipeDirection = if (swipeDirectionNext) {
+            yVelocity <= -SWIPE_FLING_VELOCITY
+        } else {
+            yVelocity >= SWIPE_FLING_VELOCITY
+        }
+        if (apply && (progress >= SWIPE_THRESHOLD_RATIO || flingInSwipeDirection)) {
+            applyPageDrag(dy, 1f - swipeFade(progress))
             overlay.shortSwipeCard.translationY = swipeBaseTranslation + dy
             commitVerticalDrag(swipeTargetIndex, swipeDirectionNext)
         } else {
@@ -1099,13 +1122,16 @@ class ShortVideoController(
         updateIndexLabel()
         maybeLoadMore()
         launchSwitch(targetIndex)
-        animatePageViews(pageTarget, 0f, SWIPE_ANIMATION_MS)
+        val animationDuration = (SWIPE_ANIMATION_MS * (1f - swipeProgress.coerceIn(0f, 1f)))
+            .toLong()
+            .coerceIn(SWIPE_ANIMATION_MIN_MS, SWIPE_ANIMATION_MS)
+        animatePageViews(pageTarget, 0f, animationDuration)
         val card = overlay.shortSwipeCard
         card.animate().cancel()
         card.animate()
             .translationY(0f)
             .alpha(1f)
-            .setDuration(SWIPE_ANIMATION_MS)
+            .setDuration(animationDuration)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
                 if (active && generation == swipeGeneration) onVerticalTransitionEnd(targetItem)
@@ -1473,8 +1499,12 @@ class ShortVideoController(
         private const val ZOOM_ANIMATION_MS = 180L
         private const val PLACEHOLDER_FADE_MS = 180L
         private const val SWIPE_ANIMATION_MS = 200L
-        private const val SWIPE_THRESHOLD_RATIO = 0.2f
+        private const val SWIPE_ANIMATION_MIN_MS = 120L
+        private const val SWIPE_THRESHOLD_RATIO = 0.1f
+        private const val SWIPE_FADE_RATIO = 0.18f
         private const val SWIPE_FADE_AT_THRESHOLD = 0.7f
+        private const val SWIPE_FLING_VELOCITY = 1200f
+        private const val VELOCITY_UNITS = 1000
         private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
         private const val DISABLED_ALPHA = 0.4f
         private const val HORIZONTAL_SWIPE_DISTANCE_PER_SECOND = 20
