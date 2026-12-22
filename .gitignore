@@ -8,3 +8,6 @@ build
 /captures
 .externalNativeBuild
 .cxx
+
+# Local Jellyfin test credentials
+/jellyfin.env
