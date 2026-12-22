@@ -56,6 +56,21 @@ Most of the translations can be found in the [web client](https://translate.jell
 This client was rewritten from scratch with a fresh git history in July to August 2020, and replaces the old Cordova-based client,
 which can still be found [in the archives](https://github.com/jellyfin-archive/jellyfin-android-original).
 
+## JellyShort fork
+
+This fork is published as **jellyshort** (`org.jellyfin.mobile.short`) and can be installed alongside the official Jellyfin app.
+
+Added features:
+
+- **Short video playback mode**: vertically swipe through videos in the current library, folder, or subfolder.
+- **Smooth follow-finger swiping**: preview the next video while dragging, pause and fade out before loading the next item, and commit on threshold or fling.
+- **Full-screen double-tap zoom**: zoom up to 3x around the tap point, pan while zoomed, and use fit/fill/stretch aspect modes.
+- **Preloading and quick switching**: preload the next item and discard stale loads during fast swipes.
+- **Source selection**: choose the library/folder playlist in short video mode, or long-press a folder/library in Jellyfin Web and select **Play short video** from the menu.
+- **Standalone package and app name**: `jellyshort` is signed for this fork and uses a separate package ID (`org.jellyfin.mobile.short`).
+
+Releases follow the latest upstream stable version with a `-short.N` suffix (for example `v2.7.3-short.1`) and publish a single signed `jellyshort-v<version>.apk` as a direct GitHub Release asset. A scheduled workflow checks for new upstream releases and attempts an automatic merge and release build.
+
 ## Build Process
 
 ### Dependencies

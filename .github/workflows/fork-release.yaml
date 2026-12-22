@@ -1,28 +1,27 @@
-name: Fork / Signed Release APK
+name: JellyShort / Signed Release APK
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version name (e.g. 2.8.0-fork.1)"
+        description: "Version name (e.g. 2.7.3-short.1)"
         required: true
-        default: "2.8.0-fork.1"
+        default: "2.7.3-short.1"
         type: string
-      release:
-        description: "Create or update a GitHub Release for this run"
-        required: false
-        default: false
-        type: boolean
   push:
     tags:
-      - v*
+      - "v*-short.*"
 
 permissions:
   contents: write
 
+concurrency:
+  group: short-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    name: Build signed release APKs
+    name: Build and publish signed APK
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -37,13 +36,13 @@ jobs:
       - name: Resolve version
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
             TAG="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.version }}"
-            TAG="v${VERSION}"
+            TAG="v${{ inputs.version }}"
           fi
-          echo "JELLYFIN_VERSION=$VERSION" >> "$GITHUB_ENV"
+          TAG="v${TAG#v}"
+          VERSION="${TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
       - name: Decode keystore
         env:
@@ -54,13 +53,13 @@ jobs:
             exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > keystore.jks
-      - name: Assemble signed release APKs
+      - name: Assemble signed release APK
         env:
           KEYSTORE_FILE: ${{ github.workspace }}/keystore.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
+        run: ./gradlew :app:assembleProprietaryRelease -Pjellyfin.version="$VERSION"
       - name: Verify signing
         run: |
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f | sort -V | tail -1)
@@ -68,29 +67,26 @@ jobs:
             echo "apksigner not found" >&2
             exit 1
           fi
-          for apk in app/build/outputs/apk/*/release/*.apk; do
+          for apk in app/build/outputs/apk/proprietary/release/*.apk; do
             echo "Verifying $apk"
             "$APKSIGNER" verify --print-certs "$apk"
           done
-      - name: Collect APKs
+      - name: Collect APK
         run: |
-          mkdir -p build/fork-apk
-          find app/build/outputs/apk -path '*/release/*.apk' -exec cp {} build/fork-apk/ \;
-          ls -l build/fork-apk/
-      - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: fork-release-apk
-          path: build/fork-apk/
-          retention-days: 30
-          if-no-files-found: error
+          mkdir -p build/short-apk
+          APK=$(find app/build/outputs/apk/proprietary/release -maxdepth 1 -name '*.apk' | head -1)
+          if [ -z "$APK" ]; then
+            echo "Release APK not found" >&2
+            exit 1
+          fi
+          cp "$APK" "build/short-apk/jellyshort-v${VERSION}.apk"
+          ls -l build/short-apk/
       - name: Publish GitHub release
-        if: github.event_name == 'push' || inputs.release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" build/fork-apk/*.apk --clobber
+            gh release upload "$TAG" build/short-apk/*.apk --clobber
           else
-            gh release create "$TAG" build/fork-apk/*.apk --generate-notes --title "$TAG"
+            gh release create "$TAG" build/short-apk/*.apk --target "$GITHUB_SHA" --title "JellyShort $TAG" --generate-notes
           fi

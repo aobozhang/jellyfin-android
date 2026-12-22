@@ -1,0 +1,131 @@
+name: JellyShort / Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: short-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream and publish release
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Setup Java
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version-file: .tools-versions
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+      - name: Detect upstream release
+        id: check
+        run: |
+          git remote add upstream https://github.com/jellyfin/jellyfin-android.git 2>/dev/null || true
+          git fetch --force --tags upstream '+refs/heads/master:refs/remotes/upstream/master'
+          UPSTREAM_TAG=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "No upstream stable tag found" >&2
+            exit 1
+          fi
+          UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
+          VERSION="${UPSTREAM_VERSION}-short.1"
+          TAG="v${VERSION}"
+          echo "UPSTREAM_TAG=$UPSTREAM_TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          if git ls-remote --exit-code --tags origin "refs/tags/v${UPSTREAM_VERSION}-short.*" >/dev/null 2>&1; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "Release for upstream ${UPSTREAM_TAG} already exists; skipping."
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "New upstream release detected: ${UPSTREAM_TAG} -> ${TAG}"
+          fi
+      - name: Merge upstream master
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-ff --no-edit upstream/master; then
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt || true
+            echo "::error::Merge conflict with upstream/master"
+            git merge --abort || true
+            exit 1
+          fi
+      - name: Decode keystore
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "Missing KEYSTORE repository secret" >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > keystore.jks
+      - name: Assemble signed release APK
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleProprietaryRelease -Pjellyfin.version="$VERSION"
+      - name: Verify signing
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner not found" >&2
+            exit 1
+          fi
+          for apk in app/build/outputs/apk/proprietary/release/*.apk; do
+            echo "Verifying $apk"
+            "$APKSIGNER" verify --print-certs "$apk"
+          done
+      - name: Collect APK
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          mkdir -p build/short-apk
+          APK=$(find app/build/outputs/apk/proprietary/release -maxdepth 1 -name '*.apk' | head -1)
+          if [ -z "$APK" ]; then
+            echo "Release APK not found" >&2
+            exit 1
+          fi
+          cp "$APK" "build/short-apk/jellyshort-v${VERSION}.apk"
+          ls -l build/short-apk/
+      - name: Commit merge and tag
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          git tag "$TAG"
+          git push --atomic origin HEAD:master "refs/tags/$TAG"
+      - name: Publish GitHub release
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$TAG" build/short-apk/*.apk --title "JellyShort $TAG" --generate-notes
+      - name: Open issue on failure
+        if: failure() && steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="Upstream sync failed for ${UPSTREAM_TAG}"
+          if gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -Fxq "$TITLE"; then
+            echo "Open issue already exists: $TITLE"
+            exit 0
+          fi
+          BODY=$(printf 'Automatic upstream sync failed for `%s`.\n\n- Run: %s/%s/actions/runs/%s\n' "$UPSTREAM_TAG" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          if [ -s /tmp/conflicts.txt ]; then
+            BODY="${BODY}"$'\n'"- Conflict files:"$'\n```\n'"$(cat /tmp/conflicts.txt)"$'\n```\n'
+          fi
+          gh issue create --title "$TITLE" --body "$BODY"
