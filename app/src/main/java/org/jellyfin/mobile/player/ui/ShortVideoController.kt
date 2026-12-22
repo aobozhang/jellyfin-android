@@ -1,6 +1,7 @@
 package org.jellyfin.mobile.player.ui
 
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -12,7 +13,9 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -87,6 +90,8 @@ class ShortVideoController(
     private var zoomPanStartX = 0f
     private var zoomPanStartY = 0f
     private var resizeModeIndex = 0
+    private var rotationDegrees = 0
+    private var rotationItemId: UUID? = null
     private val isZoomed get() = zoomScale > 1.001f
 
     // Source sheet
@@ -166,6 +171,13 @@ class ShortVideoController(
         )
 
         wireOverlayViews()
+        playerContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (rotationDegrees % 180 != 0 &&
+                (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+            ) {
+                applyRotation()
+            }
+        }
         observeState()
     }
 
@@ -196,6 +208,7 @@ class ShortVideoController(
         selectedSort = (sourceOverride ?: appPreferences.shortVideoDefaultSource)?.sort ?: ShortVideoSort.RECENT
         resizeModeIndex = 0
         applyResizeMode()
+        resetRotation()
         resetPageVisuals()
         resetZoom()
         itemCount = 0
@@ -233,6 +246,7 @@ class ShortVideoController(
         resetPageVisuals()
         resetZoom()
         resetResizeMode()
+        resetRotation()
         overlay.shortRoot.isVisible = false
         overlay.shortPlaceholderCard.isVisible = false
         overlay.shortSwipeCard.isVisible = false
@@ -293,6 +307,7 @@ class ShortVideoController(
             overlay.shortPlaceholderCard.isVisible = false
             overlay.shortStateCard.isVisible = false
             resetZoom()
+            loadRotationFor(target.id)
             viewModel.queueManager.prefetchNext()
         } else {
             targetItemId = target.id
@@ -451,6 +466,7 @@ class ShortVideoController(
             lastRenderedMediaId = id
             resetZoom()
         }
+        loadRotationFor(id)
         val index = items.indexOfFirst { it.id == id }
         if (index >= 0 && index != currentIndex) {
             currentIndex = index
@@ -473,6 +489,7 @@ class ShortVideoController(
 
     private fun onItemReady(mediaSource: JellyfinMediaSource) {
         readyItemId = mediaSource.itemId
+        loadRotationFor(mediaSource.itemId)
         overlay.shortStateCard.isVisible = false
         if (!swipeAnimating) hideLoadingPlaceholder()
         updateBottomInfo(mediaSource)
@@ -625,7 +642,12 @@ class ShortVideoController(
             top += current.top
             current = current.parent as? View
         }
-        return RectF(left, top, left + texture.width, top + texture.height)
+        val rect = RectF(left, top, left + texture.width, top + texture.height)
+        if (rotationDegrees % 360 == 0) return rect
+        val centerX = playerView.left + playerView.width / 2f
+        val centerY = playerView.top + playerView.height / 2f
+        Matrix().apply { setRotate(rotationDegrees.toFloat(), centerX, centerY) }.mapRect(rect)
+        return rect
     }
 
     private fun clampZoomTranslation(scale: Float, tx: Float, ty: Float, base: RectF = videoRectInContainer()): Pair<Float, Float> {
@@ -749,6 +771,45 @@ class ShortVideoController(
         playerView.resizeMode = RESIZE_MODES[0]
     }
 
+    private fun loadRotationFor(itemId: UUID) {
+        if (rotationItemId == itemId) return
+        rotationItemId = itemId
+        rotationDegrees = appPreferences.getShortVideoRotation(itemId)
+        applyRotation()
+    }
+
+    private fun cycleRotation() {
+        resetZoom()
+        rotationDegrees = (rotationDegrees + 90) % 360
+        applyRotation()
+        rotationItemId?.let { appPreferences.setShortVideoRotation(it, rotationDegrees) }
+    }
+
+    private fun resetRotation() {
+        rotationItemId = null
+        rotationDegrees = 0
+        applyRotation()
+    }
+
+    private fun applyRotation() {
+        val quarterTurn = rotationDegrees % 180 != 0
+        val containerWidth = playerContainer.width
+        val containerHeight = playerContainer.height
+        val rotated = quarterTurn && containerWidth > 0 && containerHeight > 0
+        val width = if (rotated) containerHeight else ViewGroup.LayoutParams.MATCH_PARENT
+        val height = if (rotated) containerWidth else ViewGroup.LayoutParams.MATCH_PARENT
+        val params = playerView.layoutParams
+        if (params.width != width || params.height != height) {
+            params.width = width
+            params.height = height
+            if (params is FrameLayout.LayoutParams) params.gravity = Gravity.CENTER
+            playerView.layoutParams = params
+        }
+        playerView.rotation = rotationDegrees.toFloat()
+        overlay.shortRotateButton.contentDescription =
+            context.getString(R.string.short_video_rotate_degrees, rotationDegrees)
+    }
+
     // endregion
 
     // region Wiring
@@ -760,6 +821,7 @@ class ShortVideoController(
         overlay.shortStateSwitch.setOnClickListener { openSourceSheet() }
         overlay.shortSourceChip.setOnClickListener { openSourceSheet() }
         overlay.shortAspectButton.setOnClickListener { cycleResizeMode() }
+        overlay.shortRotateButton.setOnClickListener { cycleRotation() }
         overlay.shortSpeedButton.setOnClickListener { showSpeedMenu() }
         overlay.shortSubtitlesButton.setOnClickListener { showSubtitlesMenu() }
         overlay.shortAudioButton.setOnClickListener { showAudioMenu() }

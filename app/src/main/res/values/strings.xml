@@ -198,6 +198,8 @@
     <string name="short_video_aspect_fit">Fit</string>
     <string name="short_video_aspect_zoom">Fill (crop)</string>
     <string name="short_video_aspect_stretch">Stretch</string>
+    <string name="short_video_rotate">Rotate screen</string>
+    <string name="short_video_rotate_degrees">Rotate screen, %1$d° clockwise</string>
     <string name="short_video_play">Play</string>
     <string name="short_video_pause">Pause</string>
     <string name="short_video_speed">Playback speed</string>

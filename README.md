@@ -65,6 +65,7 @@ Added features:
 - **Short video playback mode**: vertically swipe through videos in the current library, folder, or subfolder.
 - **Smooth follow-finger swiping**: preview the next video while dragging, pause and fade out before loading the next item, and commit on threshold or fling.
 - **Full-screen double-tap zoom**: zoom up to 3x around the tap point, pan while zoomed, and use fit/fill/stretch aspect modes.
+- **Picture rotation**: rotate the video in 90° clockwise steps; the angle is remembered per video.
 - **Preloading and quick switching**: preload the next item and discard stale loads during fast swipes.
 - **Source selection**: choose the library/folder playlist in short video mode, or long-press a folder/library in Jellyfin Web and select **Play short video** from the menu.
 - **Standalone package and app name**: `jellyshort` is signed for this fork and uses a separate package ID (`org.jellyfin.mobile.short`).

@@ -49,6 +49,7 @@ object Constants {
     const val PREF_STORAGE_LOCATION = "pref_storage_location"
     const val PREF_MEDIA_SEGMENT_ACTIONS = "pref_media_segment_actions"
     const val PREF_SHORT_VIDEO_DEFAULT_SOURCE = "pref_short_video_default_source"
+    const val PREF_SHORT_VIDEO_ROTATION_PREFIX = "pref_short_video_rotation_"
 
     // InputManager commands
     const val PLAYBACK_MANAGER_COMMAND_PLAY = "unpause"

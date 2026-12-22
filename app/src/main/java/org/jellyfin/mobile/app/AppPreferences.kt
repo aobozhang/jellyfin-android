@@ -14,6 +14,7 @@ import org.jellyfin.mobile.settings.ExternalPlayerPackage
 import org.jellyfin.mobile.settings.VideoPlayerType
 import org.jellyfin.mobile.utils.Constants
 import org.jellyfin.sdk.model.api.MediaSegmentType
+import java.util.UUID
 
 class AppPreferences(context: Context) {
     private val sharedPreferences: SharedPreferences =
@@ -155,6 +156,20 @@ class AppPreferences(context: Context) {
                 }
             }
         }
+
+    fun getShortVideoRotation(itemId: UUID): Int =
+        sharedPreferences.getInt(shortVideoRotationKey(itemId), 0)
+
+    fun setShortVideoRotation(itemId: UUID, degrees: Int) {
+        val normalized = ((degrees % 360) + 360) % 360
+        sharedPreferences.edit {
+            val key = shortVideoRotationKey(itemId)
+            if (normalized == 0) remove(key) else putInt(key, normalized)
+        }
+    }
+
+    private fun shortVideoRotationKey(itemId: UUID) =
+        "${Constants.PREF_SHORT_VIDEO_ROTATION_PREFIX}${currentServerId ?: 0}_$itemId"
 }
 
 @Serializable
