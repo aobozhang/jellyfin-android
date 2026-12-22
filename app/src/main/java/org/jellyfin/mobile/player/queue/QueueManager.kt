@@ -419,17 +419,20 @@ class QueueManager(
         return jumpTo(nextIndex, playWhenReady = true, preferRemote = lastSwitchPreferRemote)
     }
 
-    fun prefetchNext() {
+    fun prefetchNext() = prefetchNeighbor(forward = true)
+
+    fun prefetchNeighbor(forward: Boolean) {
         if (currentQueue.isEmpty()) return
         val currentMediaSource = getCurrentMediaSourceOrNull()
         if (currentMediaSource is LocalJellyfinMediaSource && !lastSwitchPreferRemote) return
-        val nextIndex = (currentQueueIndex + 1) % currentQueue.size
-        val nextItemId = currentQueue[nextIndex]
-        if (nextItemId == currentMediaSource?.itemId) return
+        val offset = if (forward) 1 else -1
+        val neighborIndex = (currentQueueIndex + offset + currentQueue.size) % currentQueue.size
+        val neighborItemId = currentQueue[neighborIndex]
+        if (neighborItemId == currentMediaSource?.itemId) return
 
-        val staleKeys = prefetchedSources.keys.filter { it != nextItemId }
+        val staleKeys = prefetchedSources.keys.filter { it != neighborItemId }
         staleKeys.forEach { key -> prefetchedSources.remove(key)?.let(::discardPrefetch) }
-        if (prefetchedSources.containsKey(nextItemId)) return
+        if (prefetchedSources.containsKey(neighborItemId)) return
 
         while (prefetchedSources.size >= PREFETCH_CACHE_SIZE) {
             val oldestKey = prefetchedSources.keys.firstOrNull() ?: break
@@ -437,8 +440,8 @@ class QueueManager(
         }
 
         val maxBitrate = (currentMediaSource as? RemoteJellyfinMediaSource)?.maxStreamingBitrate
-        prefetchedSources[nextItemId] = viewModel.viewModelScope.async {
-            resolveRemotePrepared(itemId = nextItemId, maxStreamingBitrate = maxBitrate)
+        prefetchedSources[neighborItemId] = viewModel.viewModelScope.async {
+            resolveRemotePrepared(itemId = neighborItemId, maxStreamingBitrate = maxBitrate)
         }
     }
 

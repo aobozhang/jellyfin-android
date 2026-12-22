@@ -1,6 +1,7 @@
 package org.jellyfin.mobile.player.ui
 
 import android.graphics.Color
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
@@ -10,7 +11,7 @@ import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -42,6 +43,7 @@ import org.koin.core.component.inject
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 import androidx.lifecycle.viewModelScope
 import org.jellyfin.sdk.api.client.ApiClient
@@ -59,6 +61,7 @@ class ShortVideoController(
     private val context get() = binding.root.context
     private val overlay get() = binding.shortVideoOverlay
     private val playerView: PlayerView get() = binding.playerView
+    private val playerContainer: View get() = binding.playerContainer
 
     private var active = false
     private var controlsVisible = true
@@ -80,7 +83,10 @@ class ShortVideoController(
 
     // Zoom / aspect ratio
     private var zoomScale = 1f
+    private var zoomPanStartX = 0f
+    private var zoomPanStartY = 0f
     private var resizeModeIndex = 0
+    private val isZoomed get() = zoomScale > 1.001f
 
     // Source sheet
     private var sheetVisible = false
@@ -104,7 +110,9 @@ class ShortVideoController(
     private var swipeDirectionNext = false
     private var swipeTargetIndex = -1
     private var swipeBaseTranslation = 0f
-    private var swipeStartedAtRest = false
+    private var swipeCommitted = false
+    private var swipeAnimating = false
+    private var swipeGeneration = 0
     private var isPressingSpeedUp = false
     private var isHorizontalSeeking = false
     private var seekStartPosition = 0L
@@ -116,6 +124,7 @@ class ShortVideoController(
         NONE,
         HORIZONTAL,
         VERTICAL,
+        ZOOM_PAN,
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -141,7 +150,7 @@ class ShortVideoController(
                 }
 
                 override fun onDoubleTap(e: MotionEvent): Boolean {
-                    toggleZoomAt(e.x, e.y)
+                    if (!swipeAnimating) toggleZoomAt(e.x, e.y)
                     return true
                 }
 
@@ -184,6 +193,7 @@ class ShortVideoController(
         selectedSort = appPreferences.shortVideoDefaultSource?.sort ?: ShortVideoSort.RECENT
         resizeModeIndex = 0
         applyResizeMode()
+        resetPageVisuals()
         resetZoom()
         itemCount = 0
         overlay.shortRoot.isVisible = true
@@ -217,6 +227,7 @@ class ShortVideoController(
         sheetJob = null
         closeSourceSheet()
         hideSeekOverlayAction.run()
+        resetPageVisuals()
         resetZoom()
         resetResizeMode()
         overlay.shortRoot.isVisible = false
@@ -245,6 +256,7 @@ class ShortVideoController(
     // region Source loading
 
     private fun useCurrentQueue() {
+        resetPageVisuals()
         val (initialIds, initialIndex) = viewModel.queueManager.getInitialQueueSnapshot()
         val (currentIds, currentQueueIndex) = viewModel.queueManager.getQueueSnapshot()
         val ids = currentIds.ifEmpty { initialIds }
@@ -292,6 +304,7 @@ class ShortVideoController(
     }
 
     private fun loadSource(newSource: ShortVideoSource) {
+        resetPageVisuals()
         sourceJob?.cancel()
         pageJob?.cancel()
         loadingPage = false
@@ -446,9 +459,11 @@ class ShortVideoController(
             updateBottomInfo(mediaSource)
             showLoadingPlaceholder(items.getOrNull(index) ?: ShortVideoItem(id, mediaSource.getName(context), mediaSource.item?.path), mediaSource)
         } else {
-            updateBottomInfo(mediaSource)
-            if (overlay.shortPlaceholderCard.isVisible) {
-                overlay.shortPlaceholderTitle.text = mediaSource.getName(context)
+            if (!swipeAnimating) {
+                updateBottomInfo(mediaSource)
+                if (overlay.shortPlaceholderCard.isVisible) {
+                    overlay.shortPlaceholderTitle.text = mediaSource.getName(context)
+                }
             }
         }
     }
@@ -456,7 +471,7 @@ class ShortVideoController(
     private fun onItemReady(mediaSource: JellyfinMediaSource) {
         readyItemId = mediaSource.itemId
         overlay.shortStateCard.isVisible = false
-        hideLoadingPlaceholder()
+        if (!swipeAnimating) hideLoadingPlaceholder()
         updateBottomInfo(mediaSource)
         updatePlayPauseIcon()
         maybeLoadMore()
@@ -530,7 +545,7 @@ class ShortVideoController(
         overlay.shortTopBar.isVisible = visible
         overlay.shortRightRail.isVisible = visible
         overlay.shortBottomCard.isVisible = visible
-        overlay.shortZoomBadge.isVisible = visible && zoomScale > 1f
+        overlay.shortZoomBadge.isVisible = visible && isZoomed
     }
 
     private fun updateProgress() {
@@ -580,60 +595,133 @@ class ShortVideoController(
     private fun textureView(): android.view.TextureView? =
         playerView.videoSurfaceView as? android.view.TextureView
 
+    private fun overlayToContainerX(x: Float): Float {
+        val overlayLocation = IntArray(2).also(overlay.shortRoot::getLocationInWindow)
+        val containerLocation = IntArray(2).also(playerContainer::getLocationInWindow)
+        return x + overlayLocation[0] - containerLocation[0]
+    }
+
+    private fun overlayToContainerY(y: Float): Float {
+        val overlayLocation = IntArray(2).also(overlay.shortRoot::getLocationInWindow)
+        val containerLocation = IntArray(2).also(playerContainer::getLocationInWindow)
+        return y + overlayLocation[1] - containerLocation[1]
+    }
+
+    private fun videoRectInContainer(): RectF {
+        val texture = textureView()
+        val containerWidth = playerContainer.width.toFloat()
+        val containerHeight = playerContainer.height.toFloat()
+        if (texture == null || texture.width <= 0 || texture.height <= 0) {
+            return RectF(0f, 0f, containerWidth, containerHeight)
+        }
+        var left = 0f
+        var top = 0f
+        var current: View? = texture
+        while (current != null && current !== playerContainer) {
+            left += current.left
+            top += current.top
+            current = current.parent as? View
+        }
+        return RectF(left, top, left + texture.width, top + texture.height)
+    }
+
+    private fun clampZoomTranslation(scale: Float, tx: Float, ty: Float, base: RectF = videoRectInContainer()): Pair<Float, Float> {
+        val containerWidth = playerContainer.width.toFloat()
+        val containerHeight = playerContainer.height.toFloat()
+        if (containerWidth <= 0f || containerHeight <= 0f) return 0f to 0f
+        val cx = containerWidth / 2f
+        val cy = containerHeight / 2f
+        val left = cx + (base.left - cx) * scale
+        val right = cx + (base.right - cx) * scale
+        val top = cy + (base.top - cy) * scale
+        val bottom = cy + (base.bottom - cy) * scale
+        val clampedX = if (right - left <= containerWidth) {
+            (containerWidth - left - right) / 2f
+        } else {
+            tx.coerceIn(containerWidth - right, -left)
+        }
+        val clampedY = if (bottom - top <= containerHeight) {
+            (containerHeight - top - bottom) / 2f
+        } else {
+            ty.coerceIn(containerHeight - bottom, -top)
+        }
+        return clampedX to clampedY
+    }
+
     private fun toggleZoomAt(x: Float, y: Float) {
-        val texture = textureView() ?: return
-        if (zoomScale > 1f) {
-            animateZoomTo(1f)
+        if (isZoomed) {
             zoomScale = 1f
+            animateZoomTo(1f, 0f, 0f)
             updateZoomBadge()
             return
         }
-        val videoLocation = IntArray(2).also(texture::getLocationInWindow)
-        val overlayLocation = IntArray(2).also(overlay.shortRoot::getLocationInWindow)
-        val rawX = x + overlayLocation[0] - videoLocation[0]
-        val rawY = y + overlayLocation[1] - videoLocation[1]
-        val inside = rawX in 0f..texture.width.toFloat() && rawY in 0f..texture.height.toFloat()
-        texture.pivotX = if (inside) rawX else texture.width / 2f
-        texture.pivotY = if (inside) rawY else texture.height / 2f
-        // Allow the scaled texture to draw outside the fitted video frame, clipped by the fullscreen view.
-        var parent = texture.parent as? ViewGroup
-        while (parent != null && parent !== playerView) {
-            parent.clipChildren = false
-            parent.clipToPadding = false
-            parent = parent.parent as? ViewGroup
-        }
-        zoomScale = DOUBLE_TAP_ZOOM
-        animateZoomTo(DOUBLE_TAP_ZOOM)
+        val texture = textureView() ?: return
+        if (texture.width <= 0 || texture.height <= 0) return
+        val base = videoRectInContainer()
+        val containerWidth = playerContainer.width.toFloat()
+        val containerHeight = playerContainer.height.toFloat()
+        if (containerWidth <= 0f || containerHeight <= 0f) return
+        // Cover the viewport at zoom so the video expands outside the fitted letterbox frame.
+        val coverScale = max(containerWidth / base.width(), containerHeight / base.height())
+        val scale = max(DOUBLE_TAP_ZOOM, coverScale)
+        val cx = containerWidth / 2f
+        val cy = containerHeight / 2f
+        val px = overlayToContainerX(x)
+        val py = overlayToContainerY(y)
+        val anchor = base.contains(px, py)
+        val rawTx = if (anchor) (px - cx) * (1f - scale) else 0f
+        val rawTy = if (anchor) (py - cy) * (1f - scale) else 0f
+        val (tx, ty) = clampZoomTranslation(scale, rawTx, rawTy, base)
+        playerContainer.pivotX = cx
+        playerContainer.pivotY = cy
+        zoomScale = scale
+        animateZoomTo(scale, tx, ty)
         updateZoomBadge()
     }
 
-    private fun animateZoomTo(scale: Float) {
-        val texture = textureView() ?: return
-        texture.animate().cancel()
-        texture.animate()
+    private fun animateZoomTo(scale: Float, translationX: Float, translationY: Float) {
+        val container = playerContainer
+        container.animate().cancel()
+        container.animate()
             .scaleX(scale)
             .scaleY(scale)
+            .translationX(translationX)
+            .translationY(translationY)
             .setDuration(ZOOM_ANIMATION_MS)
             .start()
     }
 
     private fun resetZoom() {
         zoomScale = 1f
-        textureView()?.let { texture ->
-            texture.animate().cancel()
-            texture.scaleX = 1f
-            texture.scaleY = 1f
-            texture.pivotX = texture.width / 2f
-            texture.pivotY = texture.height / 2f
-        }
+        val container = playerContainer
+        container.animate().cancel()
+        container.scaleX = 1f
+        container.scaleY = 1f
+        container.translationX = 0f
+        container.translationY = 0f
         updateZoomBadge()
     }
 
+    private fun beginZoomPan() {
+        val container = playerContainer
+        container.animate().cancel()
+        container.scaleX = zoomScale
+        container.scaleY = zoomScale
+        zoomPanStartX = container.translationX
+        zoomPanStartY = container.translationY
+    }
+
+    private fun updateZoomPan(dx: Float, dy: Float) {
+        val (tx, ty) = clampZoomTranslation(zoomScale, zoomPanStartX + dx, zoomPanStartY + dy)
+        playerContainer.translationX = tx
+        playerContainer.translationY = ty
+    }
+
     private fun updateZoomBadge() {
-        val zoomed = zoomScale > 1f
+        val zoomed = isZoomed
         overlay.shortZoomBadge.isVisible = zoomed && controlsVisible
         if (zoomed) {
-            overlay.shortZoomText.text = context.getString(R.string.short_video_zoom_level, formatZoom(zoomScale))
+            overlay.shortZoomText.text = context.getString(R.string.short_video_zoom_level, formatZoom(DOUBLE_TAP_ZOOM))
         }
     }
 
@@ -740,19 +828,22 @@ class ShortVideoController(
         val dx = event.x - startX
         val dy = event.y - startY
         if (dragMode == DragMode.NONE) {
+            if (swipeAnimating) return
             if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
-                dragMode = if (abs(dx) > abs(dy) && appPreferences.exoPlayerAllowHorizontalGesture) {
-                    DragMode.HORIZONTAL
-                } else {
-                    DragMode.VERTICAL
-                }
-                if (dragMode == DragMode.VERTICAL && !beginVerticalDrag(dy)) {
-                    dragMode = DragMode.NONE
-                    return
-                }
-                if (dragMode == DragMode.HORIZONTAL) {
-                    isHorizontalSeeking = true
-                    binding.seekOverlayLayout.isVisible = true
+                when {
+                    isZoomed -> {
+                        beginZoomPan()
+                        dragMode = DragMode.ZOOM_PAN
+                    }
+                    abs(dx) > abs(dy) && appPreferences.exoPlayerAllowHorizontalGesture -> {
+                        dragMode = DragMode.HORIZONTAL
+                        isHorizontalSeeking = true
+                        binding.seekOverlayLayout.isVisible = true
+                    }
+                    beginVerticalDrag(dy) -> {
+                        dragMode = DragMode.VERTICAL
+                    }
+                    else -> return
                 }
             } else {
                 return
@@ -760,10 +851,8 @@ class ShortVideoController(
         }
         when (dragMode) {
             DragMode.HORIZONTAL -> updateHorizontalSeek(dx)
-            DragMode.VERTICAL -> {
-                val base = swipeBaseTranslation
-                overlay.shortSwipeCard.translationY = base + (event.y - startY)
-            }
+            DragMode.VERTICAL -> if (!swipeCommitted) updateVerticalDrag(dy)
+            DragMode.ZOOM_PAN -> updateZoomPan(dx, dy)
             DragMode.NONE -> Unit
         }
     }
@@ -775,10 +864,15 @@ class ShortVideoController(
         }
         when (dragMode) {
             DragMode.HORIZONTAL -> finishHorizontalSeek(event.actionMasked == MotionEvent.ACTION_UP)
-            DragMode.VERTICAL -> finishVerticalDrag(event.actionMasked == MotionEvent.ACTION_UP, event.y - startY)
-            DragMode.NONE -> Unit
+            DragMode.VERTICAL -> {
+                if (!swipeCommitted) {
+                    finishVerticalDrag(event.actionMasked == MotionEvent.ACTION_UP, event.y - startY)
+                }
+            }
+            DragMode.ZOOM_PAN, DragMode.NONE -> Unit
         }
         dragMode = DragMode.NONE
+        swipeCommitted = false
         isHorizontalSeeking = false
         seekTimeAccumulator = 0L
     }
@@ -831,24 +925,75 @@ class ShortVideoController(
 
     // region Vertical paging
 
+    private fun resetPageVisuals() {
+        swipeAnimating = false
+        swipeCommitted = false
+        swipeTargetIndex = -1
+        swipeGeneration++
+        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+            view.animate().cancel()
+            view.translationY = 0f
+            view.alpha = 1f
+        }
+        val card = overlay.shortSwipeCard
+        card.animate().cancel()
+        card.isVisible = false
+        card.translationY = 0f
+        card.alpha = 1f
+    }
+
+    private fun preparePageForDrag() {
+        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+            view.animate().cancel()
+            view.translationY = 0f
+            view.alpha = 1f
+        }
+        overlay.shortSwipeCard.animate().cancel()
+        overlay.shortSwipeCard.alpha = 1f
+        if (readyItemId == targetItemId && viewModel.playerState.value == Player.STATE_READY) {
+            overlay.shortPlaceholderCard.isVisible = false
+        }
+    }
+
+    private fun applyPageDrag(translationY: Float, alpha: Float) {
+        binding.playerView.translationY = translationY
+        binding.playerView.alpha = alpha
+        overlay.shortPlaceholderCard.translationY = translationY
+        overlay.shortPlaceholderCard.alpha = alpha
+        overlay.shortBottomCard.translationY = translationY
+        overlay.shortBottomCard.alpha = alpha
+    }
+
+    private fun animatePageViews(translationY: Float, alpha: Float, duration: Long) {
+        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+            view.animate().cancel()
+            view.animate()
+                .translationY(translationY)
+                .alpha(alpha)
+                .setDuration(duration)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
+    }
+
     private fun beginVerticalDrag(dy: Float): Boolean {
-        if (items.isEmpty()) return false
+        if (items.isEmpty() || swipeAnimating || overlay.shortStateCard.isVisible) return false
         val next = dy < 0
         val targetIndex = if (next) nextIndex() else previousIndex()
         if (targetIndex == null) {
             if (next) maybeLoadMore()
             return false
         }
+        val targetItem = items.getOrNull(targetIndex) ?: return false
+        if (targetIndex == currentIndex) return false
+        val height = overlay.shortRoot.height.toFloat()
+        if (height <= 0f) return false
+        resetZoom()
         swipeDirectionNext = next
         swipeTargetIndex = targetIndex
-        swipeStartedAtRest = overlay.shortPlaceholderCard.isVisible && !overlay.shortStateCard.isVisible
-        val height = overlay.shortRoot.height.toFloat()
-        swipeBaseTranslation = when {
-            swipeStartedAtRest -> 0f
-            next -> height
-            else -> -height
-        }
-        val targetItem = items.getOrNull(targetIndex) ?: return false
+        swipeCommitted = false
+        swipeBaseTranslation = if (next) height else -height
+        preparePageForDrag()
         overlay.shortSwipeTitle.text = itemTitle(targetItem)
         overlay.shortSwipeSubtitle.text = source.displayName
         val card = overlay.shortSwipeCard
@@ -856,6 +1001,7 @@ class ShortVideoController(
         card.alpha = 1f
         card.translationY = swipeBaseTranslation
         card.isVisible = true
+        viewModel.queueManager.prefetchNeighbor(next)
         return true
     }
 
@@ -872,39 +1018,114 @@ class ShortVideoController(
         return if (currentIndex > 0) currentIndex - 1 else items.lastIndex
     }
 
-    private fun finishVerticalDrag(apply: Boolean, dy: Float) {
-        if (swipeTargetIndex < 0) return
-        val card = overlay.shortSwipeCard
+    private fun updateVerticalDrag(dyRaw: Float) {
+        if (swipeTargetIndex < 0 || swipeCommitted) return
         val height = overlay.shortRoot.height.toFloat()
-        val threshold = height * SWIPE_THRESHOLD_RATIO
-        val committed = apply &&
-            ((swipeDirectionNext && -dy > threshold) || (!swipeDirectionNext && dy > threshold))
-        val targetIndex = swipeTargetIndex
-        swipeTargetIndex = -1
-        if (committed) {
-            val targetItem = items.getOrNull(targetIndex)
-            if (targetItem != null) {
-                showLoadingPlaceholder(targetItem)
-            }
-            card.animate().cancel()
-            card.animate()
-                .translationY(0f)
-                .setDuration(SWIPE_ANIMATION_MS)
-                .withEndAction {
-                    card.isVisible = false
-                    if (active) switchToIndex(targetIndex)
-                }
-                .start()
+        if (height <= 0f) return
+        val dy = if (swipeDirectionNext) dyRaw.coerceIn(-height, 0f) else dyRaw.coerceIn(0f, height)
+        val progress = abs(dy) / height
+        val fade = (progress / SWIPE_THRESHOLD_RATIO).coerceIn(0f, 1f) * SWIPE_FADE_AT_THRESHOLD
+        applyPageDrag(dy, 1f - fade)
+        overlay.shortSwipeCard.translationY = swipeBaseTranslation + dy
+        if (progress >= SWIPE_THRESHOLD_RATIO) {
+            commitVerticalDrag(swipeTargetIndex, swipeDirectionNext)
+        }
+    }
+
+    private fun finishVerticalDrag(apply: Boolean, dyRaw: Float) {
+        if (swipeTargetIndex < 0 || swipeAnimating) return
+        val height = overlay.shortRoot.height.toFloat()
+        if (height <= 0f) {
+            resetPageVisuals()
+            return
+        }
+        val dy = if (swipeDirectionNext) dyRaw.coerceIn(-height, 0f) else dyRaw.coerceIn(0f, height)
+        val progress = abs(dy) / height
+        if (apply && progress >= SWIPE_THRESHOLD_RATIO) {
+            val fade = (progress / SWIPE_THRESHOLD_RATIO).coerceIn(0f, 1f) * SWIPE_FADE_AT_THRESHOLD
+            applyPageDrag(dy, 1f - fade)
+            overlay.shortSwipeCard.translationY = swipeBaseTranslation + dy
+            commitVerticalDrag(swipeTargetIndex, swipeDirectionNext)
         } else {
-            val restore = swipeBaseTranslation
-            card.animate().cancel()
-            card.animate()
-                .translationY(restore)
-                .setDuration(SWIPE_ANIMATION_MS)
-                .withEndAction {
-                    card.isVisible = false
-                }
-                .start()
+            restoreVerticalDrag()
+        }
+    }
+
+    private fun restoreVerticalDrag() {
+        if (swipeTargetIndex < 0) return
+        swipeAnimating = true
+        val generation = ++swipeGeneration
+        val base = swipeBaseTranslation
+        val card = overlay.shortSwipeCard
+        animatePageViews(0f, 1f, SWIPE_ANIMATION_MS)
+        card.animate().cancel()
+        card.animate()
+            .translationY(base)
+            .alpha(1f)
+            .setDuration(SWIPE_ANIMATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (!active || generation != swipeGeneration) return@withEndAction
+                binding.playerView.translationY = 0f
+                binding.playerView.alpha = 1f
+                overlay.shortPlaceholderCard.translationY = 0f
+                overlay.shortPlaceholderCard.alpha = 1f
+                overlay.shortBottomCard.translationY = 0f
+                overlay.shortBottomCard.alpha = 1f
+                card.isVisible = false
+                card.translationY = 0f
+                swipeAnimating = false
+                swipeTargetIndex = -1
+            }
+            .start()
+    }
+
+    private fun commitVerticalDrag(targetIndex: Int, next: Boolean) {
+        if (swipeCommitted || swipeAnimating) return
+        val targetItem = items.getOrNull(targetIndex) ?: return
+        swipeCommitted = true
+        swipeAnimating = true
+        val generation = ++swipeGeneration
+        val player = viewModel.playerOrNull
+        if (player != null && (player.isPlaying || player.playWhenReady)) {
+            viewModel.pause()
+        }
+        val height = overlay.shortRoot.height.toFloat()
+        val pageTarget = if (next) -height else height
+        resetZoom()
+        currentIndex = targetIndex
+        targetItemId = targetItem.id
+        readyItemId = null
+        updateIndexLabel()
+        maybeLoadMore()
+        launchSwitch(targetIndex)
+        animatePageViews(pageTarget, 0f, SWIPE_ANIMATION_MS)
+        val card = overlay.shortSwipeCard
+        card.animate().cancel()
+        card.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(SWIPE_ANIMATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (active && generation == swipeGeneration) onVerticalTransitionEnd(targetItem)
+            }
+            .start()
+    }
+
+    private fun onVerticalTransitionEnd(targetItem: ShortVideoItem) {
+        val matchesTarget = targetItemId == targetItem.id
+        resetPageVisuals()
+        if (!active || !matchesTarget || overlay.shortStateCard.isVisible) return
+        val mediaSource = viewModel.mediaSourceOrNull?.takeIf { it.itemId == targetItem.id }
+        updateBottomInfo(mediaSource)
+        if (readyItemId == targetItem.id && viewModel.playerState.value == Player.STATE_READY) {
+            overlay.shortPlaceholderCard.animate().cancel()
+            overlay.shortPlaceholderCard.isVisible = false
+            overlay.shortPlaceholderCard.alpha = 1f
+            updatePlayPauseIcon()
+        } else {
+            showLoadingPlaceholder(targetItem, mediaSource)
         }
     }
 
@@ -1248,11 +1469,12 @@ class ShortVideoController(
         private const val PAGE_SIZE = 20
         private const val PAGE_LOAD_THRESHOLD = 3
         private const val SEEK_MAX = 1000
-        private const val DOUBLE_TAP_ZOOM = 2f
+        private const val DOUBLE_TAP_ZOOM = 3f
         private const val ZOOM_ANIMATION_MS = 180L
         private const val PLACEHOLDER_FADE_MS = 180L
-        private const val SWIPE_ANIMATION_MS = 160L
+        private const val SWIPE_ANIMATION_MS = 200L
         private const val SWIPE_THRESHOLD_RATIO = 0.2f
+        private const val SWIPE_FADE_AT_THRESHOLD = 0.7f
         private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
         private const val DISABLED_ALPHA = 0.4f
         private const val HORIZONTAL_SWIPE_DISTANCE_PER_SECOND = 20

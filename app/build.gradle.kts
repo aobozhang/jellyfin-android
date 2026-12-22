@@ -123,7 +123,7 @@ android {
     }
 }
 
-base.archivesName.set("jellyfin-android-v${project.getVersionName()}")
+base.archivesName.set("jellyshort-v${project.getVersionName()}")
 
 dependencies {
     val proprietaryImplementation by configurations

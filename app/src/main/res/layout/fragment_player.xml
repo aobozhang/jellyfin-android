@@ -6,13 +6,21 @@
     android:layout_height="match_parent"
     android:background="@android:color/black">
 
-    <androidx.media3.ui.PlayerView
-        android:id="@+id/player_view"
+    <FrameLayout
+        android:id="@+id/player_container"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        app:pause_icon="@drawable/ic_pause_black_42dp"
-        app:play_icon="@drawable/ic_play_black_42dp"
-        app:surface_type="texture_view" />
+        android:clipChildren="false"
+        android:clipToPadding="false">
+
+        <androidx.media3.ui.PlayerView
+            android:id="@+id/player_view"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            app:pause_icon="@drawable/ic_pause_black_42dp"
+            app:play_icon="@drawable/ic_play_black_42dp"
+            app:surface_type="texture_view" />
+    </FrameLayout>
 
     <View
         android:id="@+id/seek_ripple_overlay"
