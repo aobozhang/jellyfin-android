@@ -1,113 +1,58 @@
-<h1 align="center">Jellyfin for Android</h1>
-<h3 align="center">Part of the <a href="https://jellyfin.org">Jellyfin Project</a></h3>
+# JellyShort
 
----
+JellyShort is a fork of [Jellyfin for Android](https://github.com/jellyfin/jellyfin-android) focused on short-video browsing.
 
-<p align="center">
-<img alt="Logo Banner" src="https://raw.githubusercontent.com/jellyfin/jellyfin-ux/master/branding/SVG/banner-logo-solid.svg?sanitize=true"/>
-<br/>
-<br/>
-<a href="https://github.com/jellyfin/jellyfin-android">
-<img alt="GPL 2.0 License" src="https://img.shields.io/github/license/jellyfin/jellyfin-android.svg"/>
-</a>
-<a href="https://github.com/jellyfin/jellyfin-android/releases">
-<img alt="Current Release" src="https://img.shields.io/github/release/jellyfin/jellyfin-android.svg"/>
-</a>
-<a href="https://translate.jellyfin.org/projects/jellyfin-android/jellyfin-android/">
-<img alt="Translation Status" src="https://translate.jellyfin.org/widgets/jellyfin-android/-/jellyfin-android/svg-badge.svg"/>
-</a>
-<br/>
-<a href="https://opencollective.com/jellyfin">
-<img alt="Donate" src="https://img.shields.io/opencollective/all/jellyfin.svg?label=backers"/>
-</a>
-<a href="https://features.jellyfin.org">
-<img alt="Feature Requests" src="https://img.shields.io/badge/fider-vote%20on%20features-success.svg"/>
-</a>
-<a href="https://matrix.to/#/+jellyfin:matrix.org">
-<img alt="Chat on Matrix" src="https://img.shields.io/matrix/jellyfin:matrix.org.svg?logo=matrix"/>
-</a>
-<a href="https://www.reddit.com/r/jellyfin/">
-<img alt="Join our Subreddit" src="https://img.shields.io/badge/reddit-r%2Fjellyfin-%23FF5700.svg"/>
-</a>
-<br/>
-<a href="https://play.google.com/store/apps/details?id=org.jellyfin.mobile">
-<img width="153" src="https://jellyfin.org/images/store-icons/google-play.png" alt="Jellyfin on Google Play"/>
-</a>
-<a href="https://www.amazon.com/gp/aw/d/B081RFTTQ9">
-<img width="153" src="https://jellyfin.org/images/store-icons/amazon.png" alt="Jellyfin on Amazon Appstore"/>
-</a>
-<a href="https://f-droid.org/en/packages/org.jellyfin.mobile/">
-<img width="153" src="https://jellyfin.org/images/store-icons/fdroid.png" alt="Jellyfin on F-Droid"/>
-</a>
-<br/>
-<a href="https://repo.jellyfin.org/releases/client/android/">Download archive</a>
-</p>
+- App name: **JellyShort**
+- Package: `org.jellyfin.mobile.short` (installs alongside the official Jellyfin app)
+- Releases: signed `jellyshort-v<version>.apk` files on [GitHub Releases](https://github.com/aobozhang/jellyfin-android/releases)
 
-Jellyfin Mobile is an Android app that connects to Jellyfin instances and integrates with the [official web client](https://github.com/jellyfin/jellyfin-web).
-We welcome all contributions and pull requests! If you have a larger feature in mind please open an issue so we can discuss the implementation before you start.
-Even though the client is only a web wrapper there are still lots of improvements and bug fixes that can be accomplished with Android and Kotlin knowledge.
+## Entry points
 
-Most of the translations can be found in the [web client](https://translate.jellyfin.org/projects/jellyfin/jellyfin-web) since it's the base for the Android client as well. Translations for the app can also be improved very easily from our [Weblate](https://translate.jellyfin.org/projects/jellyfin-android/jellyfin-android) instance. Look through the following graphic to see if your native language could use some work!
+Annotated UI previews with placeholder content (no real library data):
 
-<a href="https://translate.jellyfin.org/engage/jellyfin-android/">
-<img alt="Detailed Translation Status" src="https://translate.jellyfin.org/widgets/jellyfin-android/-/jellyfin-android/multi-auto.svg"/>
-</a>
+| From the player | Folder three-dot menu | Selection menu |
+| --- | --- | --- |
+| ![Player entry](docs/screenshots/entry-player.png) | ![Folder menu entry](docs/screenshots/entry-folder-menu.png) | ![Selection menu entry](docs/screenshots/entry-selection-menu.png) |
 
-This client was rewritten from scratch with a fresh git history in July to August 2020, and replaces the old Cordova-based client,
-which can still be found [in the archives](https://github.com/jellyfin-archive/jellyfin-android-original).
+## Short-video UI
 
-## JellyShort fork
+| Overlay controls | Swipe up / down | Double-tap zoom | Playback source |
+| --- | --- | --- | --- |
+| ![Short-video overlay](docs/screenshots/short-video-controls.png) | ![Swipe up and down](docs/screenshots/short-video-swipe.png) | ![Double-tap zoom](docs/screenshots/short-video-zoom.png) | ![Playback source](docs/screenshots/short-video-source-sheet.png) |
 
-This fork is published as **jellyshort** (`org.jellyfin.mobile.short`) and can be installed alongside the official Jellyfin app.
+## Features
 
-Added features:
-
-- **Short video playback mode**: vertically swipe through videos in the current library, folder, or subfolder.
+- **Short video playback mode**: swipe up for the next video and swipe down for the previous one in the current library, folder, or subfolder.
 - **Smooth follow-finger swiping**: preview the next video while dragging, pause and fade out before loading the next item, and commit on threshold or fling.
 - **Full-screen double-tap zoom**: zoom up to 3x around the tap point, pan while zoomed, and use fit/fill/stretch aspect modes.
 - **Picture rotation**: rotate the video in 90° clockwise steps; the angle is remembered per video.
 - **Preloading and quick switching**: preload the next item and discard stale loads during fast swipes.
-- **Source selection**: choose the library/folder playlist in short video mode, or long-press a folder/library in Jellyfin Web and select **Play short video** from the menu.
+- **Favorite toggle**: mark or unmark the current video from the right-side control rail without leaving short-video mode.
+- **Source selection**: choose the library/folder playlist in short video mode, or select **Play short video** from a folder/library's three-dot or selection menu in Jellyfin Web.
 - **Standalone package and app name**: `jellyshort` is signed for this fork and uses a separate package ID (`org.jellyfin.mobile.short`).
 
 Releases follow the latest upstream stable version with a `-short.N` suffix (for example `v2.7.3-short.1`) and publish a single signed `jellyshort-v<version>.apk` as a direct GitHub Release asset. A scheduled workflow checks for new upstream releases and attempts an automatic merge and release build.
 
-## Build Process
+## Build
 
-### Dependencies
+```sh
+git clone https://github.com/aobozhang/jellyfin-android.git
+cd jellyfin-android
+./gradlew assembleDebug
+```
 
-- Android SDK
+Install on a connected device or emulator:
 
-### Build
+```sh
+./gradlew installDebug
+```
 
-1. Clone or download this repository
+The signed fork release is built with:
 
-   ```sh
-   git clone https://github.com/jellyfin/jellyfin-android.git
-   cd jellyfin-android
-   ```
+```sh
+./gradlew :app:assembleProprietaryRelease -Pjellyfin.version=<version>
+```
 
-2. Open the project in Android Studio and run it from there or build an APK directly through Gradle:
+## Upstream
 
-   ```sh
-   ./gradlew assembleDebug
-   ```
-
-### Deploy to device/emulator
-
-   ```sh
-   ./gradlew installDebug
-   ```
-
-*You can also replace the "Debug" with "Release" to get an optimized release binary.*
-
-## Release Flavors
-
-There are two flavors (variants) of the Jellyfin for Android app:
-
-- The **proprietary** version comes with Google Chromecast support
-- The **libre** version comes without Google Chromecast support
-
-The proprietary version is available on [Google Play](https://play.google.com/store/apps/details?id=org.jellyfin.mobile) and the [Amazon Appstore](https://www.amazon.com/gp/aw/d/B081RFTTQ9), while the libre version is available on [F-Droid](https://f-droid.org/en/packages/org.jellyfin.mobile/).
-Additionally, `beta` releases exist for both flavors, but only the proprietary version is published to a beta track on [Google Play](https://play.google.com/store/apps/details?id=org.jellyfin.mobile).
-If you'd like to test the beta outside of Google Play, you can simply download it from the [GitHub releases](https://github.com/jellyfin/jellyfin-android/releases/latest).
+JellyShort tracks [jellyfin/jellyfin-android](https://github.com/jellyfin/jellyfin-android). Upstream documentation, translation, and support live in that repository. JellyShort is distributed under the same license as upstream; see [LICENSE.md](LICENSE.md).

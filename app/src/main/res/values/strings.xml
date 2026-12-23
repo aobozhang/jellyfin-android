@@ -206,6 +206,8 @@
     <string name="short_video_subtitles">Subtitles</string>
     <string name="short_video_audio">Audio track</string>
     <string name="short_video_more">More</string>
+    <string name="short_video_favorite">Add to favorites</string>
+    <string name="short_video_unfavorite">Remove from favorites</string>
     <string name="short_video_zoom_level">%1$sx</string>
     <string name="short_video_sort_recent">Recently added</string>
     <string name="short_video_sort_random">Random</string>

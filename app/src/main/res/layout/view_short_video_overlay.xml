@@ -192,6 +192,15 @@
         android:orientation="vertical">
 
         <ImageButton
+            android:id="@+id/short_favorite_button"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@drawable/short_video_icon_bg"
+            android:contentDescription="@string/short_video_favorite"
+            android:padding="10dp"
+            android:src="@drawable/ic_favorite_border_white_24dp" />
+
+        <ImageButton
             android:id="@+id/short_aspect_button"
             android:layout_width="44dp"
             android:layout_height="44dp"

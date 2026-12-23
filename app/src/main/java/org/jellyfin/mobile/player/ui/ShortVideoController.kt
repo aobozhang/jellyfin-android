@@ -28,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.jellyfin.mobile.R
@@ -51,6 +52,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import androidx.lifecycle.viewModelScope
 import org.jellyfin.sdk.api.client.ApiClient
+import org.jellyfin.sdk.api.client.extensions.userLibraryApi
+import org.jellyfin.sdk.api.operations.UserLibraryApi
 
 @Suppress("TooManyFunctions", "LargeClass")
 class ShortVideoController(
@@ -60,6 +63,7 @@ class ShortVideoController(
 ) : KoinComponent {
     private val appPreferences: AppPreferences by inject()
     private val apiClient: ApiClient by inject()
+    private val userLibraryApi: UserLibraryApi = apiClient.userLibraryApi
     private val repository = ShortVideoRepository(apiClient)
 
     private val context get() = binding.root.context
@@ -84,6 +88,9 @@ class ShortVideoController(
     private var sourceJob: Job? = null
     private var pageJob: Job? = null
     private var sheetJob: Job? = null
+    private var favoriteJob: Job? = null
+    private var favoriteItemId: UUID? = null
+    private var isFavorite = false
 
     // Zoom / aspect ratio
     private var zoomScale = 1f
@@ -238,9 +245,11 @@ class ShortVideoController(
         sourceJob?.cancel()
         pageJob?.cancel()
         sheetJob?.cancel()
+        favoriteJob?.cancel()
         sourceJob = null
         pageJob = null
         sheetJob = null
+        favoriteJob = null
         closeSourceSheet()
         hideSeekOverlayAction.run()
         resetPageVisuals()
@@ -337,6 +346,7 @@ class ShortVideoController(
         updateSourceChip()
         updateIndexLabel()
         overlay.shortStateCard.isVisible = false
+        applyFavoriteState(null, false)
         showLoadingPlaceholder(null)
 
         val parentId = sourceParentId(newSource) ?: run {
@@ -396,6 +406,7 @@ class ShortVideoController(
         currentIndex = index
         targetItemId = item.id
         readyItemId = null
+        applyFavoriteState(null, false)
         resetZoom()
         updateIndexLabel()
         showLoadingPlaceholder(item)
@@ -518,6 +529,62 @@ class ShortVideoController(
         overlay.shortTitle.text = mediaSource?.getName(context)?.takeIf { it.isNotBlank() }
             ?: itemTitle(item)
         overlay.shortSubtitle.text = source.displayName
+        if (mediaSource != null) {
+            applyFavoriteState(mediaSource.itemId, mediaSource.item?.userData?.isFavorite == true)
+        }
+    }
+
+    private fun applyFavoriteState(itemId: UUID?, favorite: Boolean) {
+        if (itemId != favoriteItemId) {
+            favoriteItemId = itemId
+            isFavorite = favorite
+        } else if (favoriteJob?.isActive != true) {
+            isFavorite = favorite
+        }
+        updateFavoriteButton()
+    }
+
+    private fun updateFavoriteButton() {
+        overlay.shortFavoriteButton.setImageResource(
+            if (isFavorite) R.drawable.ic_favorite_white_24dp else R.drawable.ic_favorite_border_white_24dp,
+        )
+        overlay.shortFavoriteButton.contentDescription = context.getString(
+            if (isFavorite) R.string.short_video_unfavorite else R.string.short_video_favorite,
+        )
+        if (isFavorite) {
+            overlay.shortFavoriteButton.setColorFilter(ContextCompat.getColor(context, R.color.jellyfin_accent))
+        } else {
+            overlay.shortFavoriteButton.clearColorFilter()
+        }
+    }
+
+    private fun toggleFavorite() {
+        val itemId = viewModel.mediaSourceOrNull?.itemId ?: return
+        val target = !isFavorite
+        favoriteJob?.cancel()
+        applyFavoriteState(itemId, target)
+        favoriteJob = fragment.viewLifecycleOwner.lifecycleScope.launch {
+            val result = try {
+                val response = if (target) {
+                    userLibraryApi.markFavoriteItem(itemId = itemId)
+                } else {
+                    userLibraryApi.unmarkFavoriteItem(itemId = itemId)
+                }
+                Result.success(response.content.isFavorite)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (!active || favoriteItemId != itemId) return@launch
+            result.onSuccess { favorite ->
+                isFavorite = favorite
+                updateFavoriteButton()
+            }.onFailure {
+                isFavorite = !target
+                updateFavoriteButton()
+            }
+        }
     }
 
     private fun itemTitle(item: ShortVideoItem?): String {
@@ -817,6 +884,7 @@ class ShortVideoController(
     private fun wireOverlayViews() {
         overlay.shortBackButton.setOnClickListener { fragment.onShortVideoBack() }
         overlay.shortNormalButton.setOnClickListener { fragment.exitShortVideoMode() }
+        overlay.shortFavoriteButton.setOnClickListener { toggleFavorite() }
         overlay.shortStateBack.setOnClickListener { fragment.onShortVideoBack() }
         overlay.shortStateSwitch.setOnClickListener { openSourceSheet() }
         overlay.shortSourceChip.setOnClickListener { openSourceSheet() }
@@ -832,6 +900,7 @@ class ShortVideoController(
             updatePlayPauseIcon()
         }
         overlay.shortRoot.setOnTouchListener(::handleTouch)
+        overlay.shortStateCard.setOnTouchListener(::handleTouch)
 
         overlay.shortSeekbar.setOnSeekBarChangeListener(
             object : SeekBar.OnSeekBarChangeListener {
@@ -1006,7 +1075,7 @@ class ShortVideoController(
         swipeTargetIndex = -1
         swipeProgress = 0f
         swipeGeneration++
-        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+        pageViews().forEach { view ->
             view.animate().cancel()
             view.translationY = 0f
             view.alpha = 1f
@@ -1019,7 +1088,7 @@ class ShortVideoController(
     }
 
     private fun preparePageForDrag() {
-        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+        pageViews().forEach { view ->
             view.animate().cancel()
             view.translationY = 0f
             view.alpha = 1f
@@ -1031,17 +1100,22 @@ class ShortVideoController(
         }
     }
 
+    private fun pageViews(): List<View> = listOf(
+        binding.playerView,
+        overlay.shortPlaceholderCard,
+        overlay.shortBottomCard,
+        overlay.shortStateCard,
+    )
+
     private fun applyPageDrag(translationY: Float, alpha: Float) {
-        binding.playerView.translationY = translationY
-        binding.playerView.alpha = alpha
-        overlay.shortPlaceholderCard.translationY = translationY
-        overlay.shortPlaceholderCard.alpha = alpha
-        overlay.shortBottomCard.translationY = translationY
-        overlay.shortBottomCard.alpha = alpha
+        pageViews().forEach { view ->
+            view.translationY = translationY
+            view.alpha = alpha
+        }
     }
 
     private fun animatePageViews(translationY: Float, alpha: Float, duration: Long) {
-        listOf(binding.playerView, overlay.shortPlaceholderCard, overlay.shortBottomCard).forEach { view ->
+        pageViews().forEach { view ->
             view.animate().cancel()
             view.animate()
                 .translationY(translationY)
@@ -1053,7 +1127,7 @@ class ShortVideoController(
     }
 
     private fun beginVerticalDrag(dy: Float): Boolean {
-        if (items.isEmpty() || swipeAnimating || overlay.shortStateCard.isVisible) return false
+        if (items.isEmpty() || swipeAnimating) return false
         val next = dy < 0
         val targetIndex = if (next) nextIndex() else previousIndex()
         if (targetIndex == null) {
@@ -1151,12 +1225,10 @@ class ShortVideoController(
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
                 if (!active || generation != swipeGeneration) return@withEndAction
-                binding.playerView.translationY = 0f
-                binding.playerView.alpha = 1f
-                overlay.shortPlaceholderCard.translationY = 0f
-                overlay.shortPlaceholderCard.alpha = 1f
-                overlay.shortBottomCard.translationY = 0f
-                overlay.shortBottomCard.alpha = 1f
+                pageViews().forEach { view ->
+                    view.translationY = 0f
+                    view.alpha = 1f
+                }
                 card.isVisible = false
                 card.translationY = 0f
                 swipeAnimating = false
@@ -1171,6 +1243,7 @@ class ShortVideoController(
         swipeCommitted = true
         swipeAnimating = true
         val generation = ++swipeGeneration
+        applyFavoriteState(null, false)
         val player = viewModel.playerOrNull
         if (player != null && (player.isPlaying || player.playWhenReady)) {
             viewModel.pause()
@@ -1204,7 +1277,8 @@ class ShortVideoController(
     private fun onVerticalTransitionEnd(targetItem: ShortVideoItem) {
         val matchesTarget = targetItemId == targetItem.id
         resetPageVisuals()
-        if (!active || !matchesTarget || overlay.shortStateCard.isVisible) return
+        overlay.shortStateCard.isVisible = false
+        if (!active || !matchesTarget) return
         val mediaSource = viewModel.mediaSourceOrNull?.takeIf { it.itemId == targetItem.id }
         updateBottomInfo(mediaSource)
         if (readyItemId == targetItem.id && viewModel.playerState.value == Player.STATE_READY) {

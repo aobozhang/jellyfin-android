@@ -17,10 +17,7 @@
         item.dataset.type === 'CollectionFolder' ||
         item.dataset.type === 'Folder';
 
-    const getSelectedFolder = () => {
-        const checked = document.querySelectorAll('input.chkItemSelect:checked');
-        if (checked.length !== 1) return null;
-        const item = checked[0].closest('[data-id]');
+    const getFolderFromItem = (item) => {
         if (!item || !item.dataset.id || !isFolderItem(item)) return null;
         const labelElement = item.querySelector('.cardText a, .listItemBodyText');
         const name = (
@@ -35,13 +32,19 @@
         };
     };
 
+    const getSelectedFolder = () => {
+        const checked = document.querySelectorAll('input.chkItemSelect:checked');
+        if (checked.length !== 1) return null;
+        return getFolderFromItem(checked[0].closest('[data-id]'));
+    };
+
     const getTopParentId = () => {
         const query = window.location.hash.split('?')[1];
         if (!query) return '';
         return new URLSearchParams(query).get('topParentId') || '';
     };
 
-    const createActionButton = () => {
+    const createActionButton = (selected) => {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'listItem listItem-button actionSheetMenuItem actionsheet-xlargeFont emby-button';
@@ -60,9 +63,6 @@
         button.append(icon, body);
 
         button.addEventListener('click', () => {
-            const selected = getSelectedFolder();
-            if (!selected) return;
-
             const isLibrary = selected.type === 'CollectionFolder';
             const libraryId = isLibrary ? selected.id : (getTopParentId() || selected.id);
             const folderId = isLibrary ? '' : selected.id;
@@ -77,12 +77,14 @@
         return button;
     };
 
+    let menuFolder = null;
+
     const syncActionSheet = () => {
         const scroller = document.querySelector('.actionSheet .actionSheetScroller');
         if (!scroller) return;
 
         const isMultiSelectMenu = !!scroller.querySelector('[data-id="selectall"]');
-        const selected = isMultiSelectMenu ? getSelectedFolder() : null;
+        const selected = isMultiSelectMenu ? getSelectedFolder() : menuFolder;
         const existing = scroller.querySelector(`[${ACTION_ATTR}]`);
 
         if (!selected) {
@@ -91,7 +93,7 @@
         }
         if (existing) return;
 
-        scroller.appendChild(createActionButton());
+        scroller.appendChild(createActionButton(selected));
     };
 
     let scheduled = false;
@@ -125,7 +127,13 @@
             }
         }).observe(document.body, { childList: true, subtree: true });
         window.addEventListener('hashchange', scheduleSync);
-        document.addEventListener('click', scheduleSync, true);
+        document.addEventListener('click', (event) => {
+            const menuButton = event.target.closest?.('[data-action="menu"]');
+            menuFolder = menuButton
+                ? getFolderFromItem(menuButton.closest('[data-id]'))
+                : null;
+            scheduleSync();
+        }, true);
         scheduleSync();
     };
 
